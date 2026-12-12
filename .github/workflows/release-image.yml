@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: sysinit-at/termelix-frontend
-          ref: 70b978a17e6ad9d9724949c3e3707aa52a9ee345
+          ref: 547a357dd98f3317d19027f0638bac65e6ce957c
           path: frontend
           persist-credentials: false
 

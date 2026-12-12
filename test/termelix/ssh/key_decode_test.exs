@@ -51,19 +51,13 @@ defmodule Termelix.SSH.KeyDecodeTest do
     openssh = gen.("openssh_ed25519", ["-t", "ed25519", "-N", ""])
     openssh_rsa = gen.("openssh_rsa", ["-t", "rsa", "-b", "2048", "-N", ""])
     openssh_enc = gen.("openssh_enc", ["-t", "ed25519", "-N", @key_passphrase])
-    # RSA, not ECDSA. `ssh-keygen -t ecdsa -m PEM` emits an EC key with EXPLICIT curve
-    # parameters, and OTP's `pem_entry_decode/1` raises a MatchError on the ASN.1
-    # `invalid_choice_tag` for those — a pre-existing OTP limitation, not something this module
-    # introduced (the decoder it replaced made the same call). Covered explicitly below.
+
     pem = gen.("pem_rsa", ["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", ""])
     pem_enc = gen.("pem_enc", ["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", @key_passphrase])
 
     # ssh-keygen only writes PKCS#8 by converting an existing key in place.
     pkcs8 = gen.("pkcs8_rsa", ["-t", "rsa", "-b", "2048", "-N", ""])
 
-    # Kept solely to pin the OTP limitation documented above, so it is a stated fact rather
-    # than something the next person rediscovers from a generic failure.
-    pem_ecdsa = gen.("pem_ecdsa", ["-t", "ecdsa", "-m", "PEM", "-N", ""])
     {_, 0} = System.cmd("ssh-keygen", ["-p", "-m", "PKCS8", "-f", pkcs8, "-N", "", "-q"])
 
     # A PEM block holding only a public key — the shape `hd/1` on the entry list would pick.
@@ -74,7 +68,6 @@ defmodule Termelix.SSH.KeyDecodeTest do
 
     %{
       keys: %{
-        pem_ecdsa: File.read!(pem_ecdsa),
         openssh: File.read!(openssh),
         openssh_pub: File.read!(openssh <> ".pub"),
         openssh_rsa: File.read!(openssh_rsa),
@@ -180,19 +173,25 @@ defmodule Termelix.SSH.KeyDecodeTest do
       assert elem(key, 0) == :RSAPrivateKey
     end
 
-    # NOT a defect in this module and NOT a regression: the decoder this replaced made the same
-    # `:public_key.pem_entry_decode/1` call, so an `ssh-keygen -t ecdsa -m PEM` key has never
-    # worked here. OTP raises MatchError on the ASN.1 `invalid_choice_tag` because that key
-    # carries EXPLICIT curve parameters rather than a named-curve OID. Pinned so the behaviour
-    # is a known limitation with a workaround (use ed25519, or RSA, or the OpenSSH format —
-    # all three are covered above and all three work) instead of a mystery.
-    test "an ECDSA key in PEM form is rejected — a known OTP limitation", %{keys: keys} do
-      assert {:error, :key_decode_failed} = KeyDecode.decode(keys.pem_ecdsa, nil)
-      assert {:error, :key_decode_failed} = KeyDecode.check_format(keys.pem_ecdsa)
+    # ssh-keygen can encode EC parameters explicitly or by curve name,
+    # depending on the host crypto library. Select the encoding in the fixture.
+    test "a named-curve ECDSA key in PEM form decodes" do
+      key = :public_key.generate_key({:namedCurve, :secp256r1})
+      entry = :public_key.pem_entry_encode(:ECPrivateKey, key)
+      pem = :public_key.pem_encode([entry])
 
-      # The same key in OpenSSH form is fine, which is what the operator should be told.
-      assert {:error, msg} = {:error, KeyDecode.message(:key_decode_failed)}
-      assert is_binary(msg) and msg != ""
+      assert :ok = KeyDecode.check_format(pem)
+      assert {:ok, decoded} = KeyDecode.decode(pem, nil)
+      assert elem(decoded, 0) == :ECPrivateKey
+      assert decoded == :public_key.pem_entry_decode(entry)
+    end
+
+    test "a malformed EC private key returns a decode failure" do
+      pem = :public_key.pem_encode([{:ECPrivateKey, <<48, 1, 0>>, :not_encrypted}])
+
+      assert {:error, :key_decode_failed} = KeyDecode.decode(pem, nil)
+      assert {:error, :key_decode_failed} = KeyDecode.check_format(pem)
+      assert KeyDecode.message(:key_decode_failed) != ""
     end
 
     test "a wrong passphrase is reported as a decryption failure", %{keys: keys} do

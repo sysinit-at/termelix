@@ -10,18 +10,18 @@ Use the same release tag for both repositories.
 
 ## Installation
 
-Download the Docker archive for your Linux host from [the release page](https://github.com/sysinit-at/termelix/releases/tag/v0.5.1)
+Download the Docker archive for your Linux host from [the release page](https://github.com/sysinit-at/termelix/releases/tag/v0.5.2)
 along with `SHA256SUMS`. Choose `amd64` for Intel and AMD systems or `arm64` for 64-bit ARM.
 Set `arch` to match the file you downloaded. The image includes the web client.
 
 ```sh
 arch=amd64
-file="termelix-v0.5.1-linux-$arch.tar.gz"
+file="termelix-v0.5.2-linux-$arch.tar.gz"
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c - &&
   docker load -i "$file" &&
   docker run -d --name termelix --restart unless-stopped \
     -p 127.0.0.1:8080:8080 \
-    -v termelix-data:/app/data termelix:v0.5.1
+    -v termelix-data:/app/data termelix:v0.5.2
 ```
 
 Open [localhost on port 8080](http://localhost:8080) and create the first administrator account.
@@ -32,9 +32,9 @@ trusted browser origins are required.
 To build the image from source with Docker Compose, start in an empty working directory.
 
 ```sh
-git clone --branch v0.5.1 --depth 1 https://github.com/sysinit-at/termelix.git
+git clone --branch v0.5.2 --depth 1 https://github.com/sysinit-at/termelix.git
 cd termelix
-git clone --branch v0.5.1 --depth 1 https://github.com/sysinit-at/termelix-frontend.git frontend
+git clone --branch v0.5.2 --depth 1 https://github.com/sysinit-at/termelix-frontend.git frontend
 docker compose -f docker/docker-compose.yml up --build -d
 ```
 
@@ -67,7 +67,7 @@ Development data lives under `./db/data`. Never commit local databases or genera
 
 ## Command-line client
 
-Download `tmx` and `tmx.sha256` from the [release](https://github.com/sysinit-at/termelix/releases/tag/v0.5.1).
+Download `tmx` and `tmx.sha256` from the [release](https://github.com/sysinit-at/termelix/releases/tag/v0.5.2).
 Verify the checksum before running the script. It requires Bash and curl.
 
 ```sh
