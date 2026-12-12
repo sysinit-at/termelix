@@ -22,13 +22,20 @@ defmodule Termelix.Totp do
       — or one from an older step — is rejected on reuse. Only past/current steps are
       accepted so a future-step code can never poison the marker.
 
-  `verify_login/3`, `enable/3` and `disable/4` take an optional `now` (seconds) so
+  `verify_login/3`, `enable/4` and `disable/4` take an optional `now` (seconds) so
   tests can pick their timesteps instead of sleeping.
 
+  `enable/4` requires the account password (same `valid_password?` check `disable/4` uses,
+  same OIDC exemption) before it will arm 2FA — a stolen session cookie alone can no longer
+  turn on a secret only the attacker holds. `TermelixWeb.TotpController.enable/2` follows a
+  successful enable by revoking the user's other sessions (sparing the one that made the
+  request), so a takeover attempt is visible rather than silently locking the owner out.
+
   Not ported (consistent with the login fold-in's trusted-device note in `UserController`):
-  the trusted-device "Remember Me" bypass, the enable-time revoke-other-sessions sweep,
-  and the standalone backup-code regeneration route.
+  the trusted-device "Remember Me" bypass, and the standalone backup-code regeneration route.
   """
+
+  import Ecto.Query, only: [from: 2]
 
   alias Termelix.Repo
   alias Termelix.Schema.User
@@ -67,17 +74,31 @@ defmodule Termelix.Totp do
   # --- enable ---------------------------------------------------------------
 
   @doc """
-  Enable TOTP after verifying the initial `code` against the pending `totpSecret`. On success
-  mints and stores (DEK-encrypted) a fresh set of backup codes, flips `totpEnabled`, and
-  returns `{:ok, backup_codes}`. Guards mirror the Node route's error ladder; code attempts
-  are rate limited and replay-protected (see the moduledoc).
+  Enable TOTP after verifying the account `password` and the initial `code` against the
+  pending `totpSecret`. On success mints and stores (DEK-encrypted) a fresh set of backup
+  codes, flips `totpEnabled`, and returns `{:ok, backup_codes}`.
+
+  `password` is required and checked with the same `valid_password?` path `disable/4` uses,
+  for the same reason: without it, a stolen session cookie is enough to arm 2FA with a secret
+  only the attacker holds, durably locking the real owner out. A user with no `passwordHash`
+  (OIDC/external) is exempt exactly as `disable/4` exempts them. The exemption goes by the
+  stored hash, not by `isOidc`: an account an admin linked to an OIDC identity has both, and
+  it keeps the password step. Code attempts are rate limited and replay-protected (see the
+  moduledoc). The password budget is the caller's (`TotpController`), as for `disable/4`.
   """
-  @spec enable(User.t(), String.t(), integer()) ::
+  @spec enable(User.t(), String.t() | nil, String.t(), integer()) ::
           {:ok, [String.t()]}
-          | {:error, :password_login_disabled | :already_enabled | :not_initiated | :invalid_code}
+          | {:error,
+             :password_login_disabled
+             | :already_enabled
+             | :not_initiated
+             | :password_required
+             | :incorrect_password
+             | :invalid_code}
           | {:error, :rate_limited, pos_integer()}
-  def enable(%User{} = user, code, now \\ System.os_time(:second)) do
+  def enable(%User{} = user, password, code, now \\ System.os_time(:second)) do
     du = decrypt_user(user)
+    oidc? = blank?(du.passwordHash)
 
     cond do
       not Accounts.password_login_allowed?() ->
@@ -89,19 +110,25 @@ defmodule Termelix.Totp do
       blank?(du.totpSecret) ->
         {:error, :not_initiated}
 
+      not oidc? and blank?(password) ->
+        {:error, :password_required}
+
+      not oidc? and not valid_password?(du, password) ->
+        {:error, :incorrect_password}
+
       true ->
-        case RateLimiter.check_totp(user.id) do
+        case RateLimiter.check_reauth_totp(user.id) do
           {:error, retry_after} ->
             {:error, :rate_limited, retry_after}
 
           :ok ->
             if reauth(du, code, now) do
-              RateLimiter.reset_totp(user.id)
+              RateLimiter.reset_reauth_totp(user.id)
               codes = generate_backup_codes()
               update_user(du, %{totpEnabled: true, totpBackupCodes: Jason.encode!(codes)})
               {:ok, codes}
             else
-              RateLimiter.record_totp_failure(user.id)
+              RateLimiter.record_reauth_totp_failure(user.id)
               {:error, :invalid_code}
             end
         end
@@ -112,7 +139,7 @@ defmodule Termelix.Totp do
 
   @doc """
   Disable TOTP. Requires a valid `code` (a TOTP code or an unused backup code) plus, for
-  non-OIDC users, the account `password`. Clears `totpSecret`/`totpBackupCodes` and flips
+  every user that has one, the account `password`. Clears `totpSecret`/`totpBackupCodes` and flips
   `totpEnabled` off. Error tags mirror the Node route; `{:missing_credentials, oidc?}`
   carries whether the user is OIDC so the controller can pick the right 400 message.
   Code attempts are rate limited and replay-protected (see the moduledoc).
@@ -127,7 +154,7 @@ defmodule Termelix.Totp do
           | {:error, :rate_limited, pos_integer()}
   def disable(%User{} = user, password, code, now \\ System.os_time(:second)) do
     du = decrypt_user(user)
-    oidc? = du.isOidc == true
+    oidc? = blank?(du.passwordHash)
 
     cond do
       blank?(code) or (not oidc? and blank?(password)) ->
@@ -140,21 +167,58 @@ defmodule Termelix.Totp do
         {:error, :not_enabled}
 
       true ->
-        case RateLimiter.check_totp(user.id) do
+        case RateLimiter.check_reauth_totp(user.id) do
           {:error, retry_after} ->
             {:error, :rate_limited, retry_after}
 
           :ok ->
             if reauth(du, code, now) do
-              RateLimiter.reset_totp(user.id)
+              RateLimiter.reset_reauth_totp(user.id)
               RateLimiter.reset_totp_step(user.id)
               update_user(du, %{totpEnabled: false, totpSecret: nil, totpBackupCodes: nil})
               :ok
             else
-              RateLimiter.record_totp_failure(user.id)
+              RateLimiter.record_reauth_totp_failure(user.id)
               {:error, :invalid_reauth}
             end
         end
+    end
+  end
+
+  # --- step-up (connect policy) ----------------------------------------------
+
+  @doc """
+  Verify `code` for a human step-up on an ALREADY-authenticated session
+  (`POST /users/step-up`, see `Termelix.ConnectPolicy.StepUp`).
+
+  Same check as `disable/4`'s code argument: a fresh TOTP step (replay-protected) or a one-time
+  backup code, budgeted by the `{:reauth_totp, user_id}` bucket. Sharing that bucket is the point:
+  guesses cannot be spread over `totp/enable`, `totp/disable` and step-up to multiply the
+  allowance, and a fumbled code never touches the login budget.
+  """
+  @spec verify_step_up(User.t(), term(), integer()) ::
+          :ok
+          | {:error, :not_enabled}
+          | {:error, :invalid_code, non_neg_integer()}
+          | {:error, :rate_limited, pos_integer()}
+  def verify_step_up(%User{} = user, code, now \\ System.os_time(:second)) do
+    du = decrypt_user(user)
+
+    if du.totpEnabled == true do
+      case RateLimiter.check_reauth_totp(user.id) do
+        {:error, retry_after} ->
+          {:error, :rate_limited, retry_after}
+
+        :ok ->
+          if reauth(du, code, now) do
+            RateLimiter.reset_reauth_totp(user.id)
+            :ok
+          else
+            {:error, :invalid_code, RateLimiter.record_reauth_totp_failure(user.id)}
+          end
+      end
+    else
+      {:error, :not_enabled}
     end
   end
 
@@ -278,19 +342,37 @@ defmodule Termelix.Totp do
     secret |> String.upcase() |> Base.decode32(padding: false, case: :upper)
   end
 
-  defp consume_backup_code(%User{} = du, code) when is_binary(code) do
-    codes = parse_backup_codes(du.totpBackupCodes)
+  # A backup code is good for one use. The list is read from the ROW, not from the caller's
+  # copy of the user, and written back only if the row still holds what was read: two requests
+  # that both loaded the user before either wrote must not both pass with one code, and two
+  # different codes written from the same copy must not put the first one back. A write that
+  # lost the race reads again, a few times, and then refuses.
+  @backup_code_tries 3
 
-    if code in codes do
-      remaining = List.delete(codes, code)
-      update_user(du, %{totpBackupCodes: Jason.encode!(remaining)})
-      true
-    else
-      false
-    end
-  end
+  defp consume_backup_code(%User{id: id}, code) when is_binary(code),
+    do: consume_backup_code(id, code, @backup_code_tries)
 
   defp consume_backup_code(_, _), do: false
+
+  defp consume_backup_code(_id, _code, 0), do: false
+
+  defp consume_backup_code(id, code, tries) do
+    with %User{totpBackupCodes: stored} = row when is_binary(stored) <- Repo.get(User, id),
+         codes = parse_backup_codes(decrypt_user(row).totpBackupCodes),
+         true <- code in codes do
+      %{totpBackupCodes: sealed} =
+        seal(id, %{totpBackupCodes: Jason.encode!(List.delete(codes, code))})
+
+      query = from(u in User, where: u.id == ^id and u.totpBackupCodes == ^stored)
+
+      case Repo.update_all(query, set: [totpBackupCodes: sealed]) do
+        {1, _} -> true
+        {0, _} -> consume_backup_code(id, code, tries - 1)
+      end
+    else
+      _ -> false
+    end
+  end
 
   defp parse_backup_codes(json) when is_binary(json) and json != "" do
     case Jason.decode(json) do
@@ -334,14 +416,15 @@ defmodule Termelix.Totp do
   # keys in `attrs` are written, so untouched columns (e.g. the stored `totpSecret` on an
   # enable) keep their ciphertext. Nils and booleans pass through unencrypted.
   defp update_user(%User{id: id} = user, attrs) do
-    attrs =
-      if Enum.any?([:totpSecret, :totpBackupCodes], &encryptable?(Map.get(attrs, &1))) do
-        DataCrypto.encrypt_record("users", attrs, id, UserKeyManager.get_user_dek(id))
-      else
-        attrs
-      end
+    user |> Ecto.Changeset.change(seal(id, attrs)) |> Repo.update!()
+  end
 
-    user |> Ecto.Changeset.change(attrs) |> Repo.update!()
+  defp seal(id, attrs) do
+    if Enum.any?([:totpSecret, :totpBackupCodes], &encryptable?(Map.get(attrs, &1))) do
+      DataCrypto.encrypt_record("users", attrs, id, UserKeyManager.get_user_dek(id))
+    else
+      attrs
+    end
   end
 
   defp encryptable?(v), do: is_binary(v) and v != ""

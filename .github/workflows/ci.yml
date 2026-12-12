@@ -30,6 +30,6 @@ jobs:
           key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
           restore-keys: mix-${{ runner.os }}-
 
-      - run: mix deps.get
+      - run: mix deps.get --check-locked
 
       - run: mix precommit

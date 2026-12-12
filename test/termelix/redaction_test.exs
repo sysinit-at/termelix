@@ -2,8 +2,7 @@ defmodule Termelix.RedactionTest do
   @moduledoc """
   Pins the canonical secret-key list and the scrubber Sentry calls with it.
 
-  Sentry's own scrubber matches `"password"`/`"passwd"`/`"secret"` and nothing else, so every
-  name below is a name that used to be reported verbatim. The list is spelled out here
+  The list of fields Termelix needs to protect is spelled out here
   independently of the module under test — dropping one from `Termelix.Redaction` must fail.
   """
   use ExUnit.Case, async: true
@@ -20,8 +19,11 @@ defmodule Termelix.RedactionTest do
     passwordHash clientSecret totpSecret totpBackupCodes oidcIdentifier
     password key keyPassword sudoPassword autostartPassword autostartKey
     autostartKeyPassword socks5Password privateKey publicKey sshCert
-    client_secret bindPassword totp_code temp_token token ticket jwt
+    client_secret bindPassword totp_code temp_token token ticket jwt code
     authorization cookie DATABASE_KEY ENCRYPTION_KEY JWT_SECRET
+    x-api-key x-ticket-secret x-internal-auth x-internal-auth-token referer
+    verifier state passphrase accessToken refreshToken idToken apiKey
+    command executeCommand text content config
   )
 
   # Tables of FieldCrypto's @encrypted_fields map. Kept in sync with Redaction's own copy so a
@@ -92,6 +94,14 @@ defmodule Termelix.RedactionTest do
       assert Redaction.scrub_body(%{"token" => [@sentinel]}) == %{"token" => @filtered}
     end
 
+    test "filters the web-approval human code — reproducing it is the whole binding" do
+      # `web_approval_controller.ex` reads `params["code"]` straight off the request; an
+      # unhandled exception in that request must not ship the code that gates the approval to
+      # Sentry via the body scrubber.
+      assert Redaction.scrub_body(%{"code" => @sentinel, "approvalId" => "app_1"}) ==
+               %{"code" => @filtered, "approvalId" => "app_1"}
+    end
+
     test "filters pair lists, where the key lives in the tuple" do
       pairs = [{"authorization", @sentinel}, {"accept", "application/json"}]
       scrubbed = [{"authorization", @filtered}, {"accept", "application/json"}]
@@ -137,6 +147,37 @@ defmodule Termelix.RedactionTest do
   end
 
   describe "wiring into Sentry" do
+    test "credentials are removed from the URL, headers and both copies of query params" do
+      conn =
+        Plug.Test.conn(:get, "/ssh/websocket?ticket=#{@sentinel}&state=#{@sentinel}&page=2")
+        |> Plug.Conn.put_req_header("x-api-key", @sentinel)
+        |> Plug.Conn.put_req_header("x-ticket-secret", @sentinel)
+        |> Plug.Conn.put_req_header("referer", "https://example.com/?code=#{@sentinel}")
+        |> Plug.Conn.fetch_query_params()
+        |> Sentry.PlugContext.call(
+          header_scrubber: {Redaction, :scrub_headers, []},
+          body_scrubber: {Redaction, :scrub_body, []},
+          url_scrubber: {Redaction, :scrub_url, []}
+        )
+
+      {scrubbed, url} = Sentry.Scrubber.scrub_with_url(conn)
+      assert url =~ "page=2"
+      assert scrubbed.params["page"] == "2"
+
+      refute inspect(
+               {scrubbed.params, scrubbed.query_params, scrubbed.req_headers,
+                scrubbed.query_string, url},
+               limit: :infinity
+             ) =~ @sentinel
+    end
+
+    test "preserves SDK protection for compound credential names in request bodies" do
+      conn = %Plug.Conn{params: %{"custom_access_token" => @sentinel, "name" => "host"}}
+      scrubbed = Redaction.scrub_body(conn)
+      assert scrubbed["name"] == "host"
+      refute inspect(scrubbed) =~ @sentinel
+    end
+
     test "scrubs conn params, which is what PlugContext hands the body scrubber" do
       conn = %Plug.Conn{params: %{"keyPassword" => @sentinel, "username" => "alice"}}
 

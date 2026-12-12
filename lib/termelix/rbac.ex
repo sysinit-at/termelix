@@ -232,6 +232,19 @@ defmodule Termelix.Rbac do
     end
   end
 
+  @doc """
+  Whether `user` holds ANY active (non-expired) `host_access` grant on a host — at any level
+  (connect/view/edit/manage), directly or via a role. Distinct from `can_manage_host_sharing/2`,
+  which is true only for a `manage`-level grant, ownership, or admin: this answers the weaker
+  "does this user already have standing access?", the auto-approve condition for a break-glass
+  request.
+  """
+  @spec has_active_host_access?(User.t(), integer()) :: boolean()
+  def has_active_host_access?(%User{} = user, host_id) do
+    role_ids = list_user_role_ids(user.id)
+    find_active_host_access(host_id, user.id, role_ids) != nil
+  end
+
   @doc "The access list for a host (users + roles), newest first — shape of `RbacAccessListItem`."
   @spec list_host_access(integer()) :: [map()]
   def list_host_access(host_id) do
@@ -268,38 +281,52 @@ defmodule Termelix.Rbac do
   Create-or-update a grant for a target. `input` carries `hostId`, `grantedBy`,
   `permissionLevel`, `expiresAt`, and either `{targetType: :user, targetUserId}` or
   `{targetType: :role, targetRoleId}`. Returns `{access_id, created?}`.
+
+  There is deliberately no unique index on `(host_id, user_id)` / `(host_id, role_id)` (see the
+  migration moduledoc) — legacy databases may already carry duplicates, and this is the
+  reconciliation point instead. That makes this a check-then-insert, which needs its own
+  serialization: two concurrent upserts for the same target both read "no row" from
+  `find_host_access_by_target/1` and both insert, leaving two rows for one target. Wrapping the
+  read + write in `Repo.transaction/1` closes that — this repo opens `:immediate` transactions,
+  so the re-read inside is not just consistent, it actually blocks behind a concurrent writer
+  rather than racing it.
   """
   @spec upsert_host_access(map()) :: {integer(), boolean()}
   def upsert_host_access(input) do
-    case find_host_access_by_target(input) do
-      %HostAccess{id: id} ->
-        Repo.update_all(from(ha in HostAccess, where: ha.id == ^id),
-          set: [permissionLevel: input.permissionLevel, expiresAt: input.expiresAt]
-        )
+    {:ok, result} =
+      Repo.transaction(fn ->
+        case find_host_access_by_target(input) do
+          %HostAccess{id: id} ->
+            Repo.update_all(from(ha in HostAccess, where: ha.id == ^id),
+              set: [permissionLevel: input.permissionLevel, expiresAt: input.expiresAt]
+            )
 
-        {id, false}
+            {id, false}
 
-      nil ->
-        {user_id, role_id} =
-          case input.targetType do
-            :user -> {input.targetUserId, nil}
-            :role -> {nil, input.targetRoleId}
-          end
+          nil ->
+            {user_id, role_id} =
+              case input.targetType do
+                :user -> {input.targetUserId, nil}
+                :role -> {nil, input.targetRoleId}
+              end
 
-        row =
-          Repo.insert!(%HostAccess{
-            hostId: input.hostId,
-            userId: user_id,
-            roleId: role_id,
-            grantedBy: input.grantedBy,
-            permissionLevel: input.permissionLevel,
-            expiresAt: input.expiresAt,
-            createdAt: iso_now(),
-            accessCount: 0
-          })
+            row =
+              Repo.insert!(%HostAccess{
+                hostId: input.hostId,
+                userId: user_id,
+                roleId: role_id,
+                grantedBy: input.grantedBy,
+                permissionLevel: input.permissionLevel,
+                expiresAt: input.expiresAt,
+                createdAt: iso_now(),
+                accessCount: 0
+              })
 
-        {row.id, true}
-    end
+            {row.id, true}
+        end
+      end)
+
+    result
   end
 
   @spec find_host_access(integer(), integer()) :: HostAccess.t() | nil
@@ -378,6 +405,12 @@ defmodule Termelix.Rbac do
   defp admin?(%User{isAdmin: true}), do: true
   defp admin?(_), do: false
 
+  # No unique index backs `host_access` (see `upsert_host_access/1`'s doc), so a legacy or
+  # raced database can hold more than one row for what is meant to be one (host, target) grant.
+  # `limit: 1` without an `order_by` lets SQLite return whichever row it feels like — which
+  # duplicate answers `can_manage_host_sharing?/2` can flip between calls with no data change at
+  # all. `order_by: [desc: :id]` (autoincrement) makes "the newest grant wins" a deterministic,
+  # repeatable answer instead.
   defp find_active_host_access(host_id, user_id, role_ids) do
     filter = active_access_filter(user_id, role_ids, iso_now())
 
@@ -385,6 +418,7 @@ defmodule Termelix.Rbac do
       from ha in HostAccess,
         where: ha.hostId == ^host_id,
         where: ^filter,
+        order_by: [desc: ha.id],
         limit: 1
     )
   end
@@ -392,13 +426,19 @@ defmodule Termelix.Rbac do
   defp find_host_access_by_target(%{targetType: :user, targetUserId: uid, hostId: host_id}),
     do:
       Repo.one(
-        from ha in HostAccess, where: ha.hostId == ^host_id and ha.userId == ^uid, limit: 1
+        from ha in HostAccess,
+          where: ha.hostId == ^host_id and ha.userId == ^uid,
+          order_by: [desc: ha.id],
+          limit: 1
       )
 
   defp find_host_access_by_target(%{targetType: :role, targetRoleId: rid, hostId: host_id}),
     do:
       Repo.one(
-        from ha in HostAccess, where: ha.hostId == ^host_id and ha.roleId == ^rid, limit: 1
+        from ha in HostAccess,
+          where: ha.hostId == ^host_id and ha.roleId == ^rid,
+          order_by: [desc: ha.id],
+          limit: 1
       )
 
   # "granted to this user or one of their roles" AND "not expired".

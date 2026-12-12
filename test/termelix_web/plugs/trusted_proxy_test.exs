@@ -47,14 +47,14 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
 
     test "a trusted proxy's forwarded address is adopted" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}])
       assert conn.remote_ip == {203, 0, 113, 7}
     end
 
     test "chained proxies resolve to the right-most untrusted hop" do
       configure("10.0.0.0/8")
 
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7, 10.1.1.1, 10.23.56.5"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7, 10.1.1.1, 10.10.10.5"}])
 
       assert conn.remote_ip == {203, 0, 113, 7}
     end
@@ -63,25 +63,25 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
     # 9.9.9.9 here — a value the client chose.
     test "a client-supplied prefix ahead of the real address is ignored" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "9.9.9.9, 203.0.113.7"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "9.9.9.9, 203.0.113.7"}])
       assert conn.remote_ip == {203, 0, 113, 7}
     end
 
     test "an all-trusted chain leaves the peer in place" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "10.1.1.1"}])
-      assert conn.remote_ip == {10, 23, 56, 5}
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "10.1.1.1"}])
+      assert conn.remote_ip == {10, 10, 10, 5}
     end
 
     test "a garbage header value is ignored" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "not-an-ip"}])
-      assert conn.remote_ip == {10, 23, 56, 5}
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "not-an-ip"}])
+      assert conn.remote_ip == {10, 10, 10, 5}
     end
 
     test "an address carrying a port still parses" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7:41234"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7:41234"}])
       assert conn.remote_ip == {203, 0, 113, 7}
     end
   end
@@ -93,8 +93,8 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
   describe "IPv4-mapped IPv6 peers (the endpoint's real socket)" do
     test "a mapped proxy address still matches an IPv4 CIDR" do
       configure("10.0.0.0/8")
-      # ::ffff:10.23.56.5
-      conn = run({0, 0, 0, 0, 0, 0xFFFF, 0x0A17, 0x3805}, [{"x-forwarded-for", "203.0.113.7"}])
+      # ::ffff:10.10.10.5
+      conn = run({0, 0, 0, 0, 0, 0xFFFF, 0x0A0A, 0x0A05}, [{"x-forwarded-for", "203.0.113.7"}])
       assert conn.remote_ip == {203, 0, 113, 7}
     end
 
@@ -107,13 +107,13 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
 
     test "the peer is normalised even when nothing is forwarded" do
       configure("none")
-      conn = run({0, 0, 0, 0, 0, 0xFFFF, 0x0A17, 0x3805}, [])
-      assert conn.remote_ip == {10, 23, 56, 5}
+      conn = run({0, 0, 0, 0, 0, 0xFFFF, 0x0A0A, 0x0A05}, [])
+      assert conn.remote_ip == {10, 10, 10, 5}
     end
 
     test "a mapped address inside the forwarded chain is collapsed too" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-for", "::ffff:203.0.113.7"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-for", "::ffff:203.0.113.7"}])
       assert conn.remote_ip == {203, 0, 113, 7}
     end
 
@@ -130,7 +130,7 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
       assert run({0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
 
-      assert run({0, 0, 0, 0, 0, 0xFFFF, 0x0A17, 0x3805}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({0, 0, 0, 0, 0, 0xFFFF, 0x0A0A, 0x0A05}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
     end
   end
@@ -144,7 +144,7 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
 
     test "a trusted proxy's scheme is adopted" do
       configure("10.0.0.0/8")
-      conn = run({10, 23, 56, 5}, [{"x-forwarded-proto", "https"}])
+      conn = run({10, 10, 10, 5}, [{"x-forwarded-proto", "https"}])
       assert conn.scheme == :https
     end
   end
@@ -170,18 +170,18 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
     test "`none` disables forwarding entirely" do
       configure("none")
 
-      assert run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
-               {10, 23, 56, 5}
+      assert run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+               {10, 10, 10, 5}
     end
 
     test "a bare address is treated as a single host" do
-      configure("10.23.56.5")
+      configure("10.10.10.5")
 
-      assert run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
 
-      assert run({10, 23, 56, 6}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
-               {10, 23, 56, 6}
+      assert run({10, 10, 10, 6}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+               {10, 10, 10, 6}
     end
 
     test "a non-byte-aligned prefix masks correctly" do
@@ -208,34 +208,34 @@ defmodule TermelixWeb.Plugs.TrustedProxyTest do
     test "an unparseable entry is skipped rather than crashing the pipeline" do
       configure("nonsense,10.0.0.0/8")
 
-      assert run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
     end
 
-    # `::ffff:10.23.56.5` is exactly how that proxy looks on the wire, so naming it that way in
+    # `::ffff:10.10.10.5` is exactly how that proxy looks on the wire, so naming it that way in
     # TRUSTED_PROXIES is a reasonable thing for an operator to do. It has to match the peer, which
     # the plug has already normalised to `{10,23,56,5}`.
     test "a proxy configured in IPv4-mapped form is trusted" do
-      configure("::ffff:10.23.56.5")
+      configure("::ffff:10.10.10.5")
 
-      assert run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
 
-      assert run({0, 0, 0, 0, 0, 0xFFFF, 0x0A17, 0x3805}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({0, 0, 0, 0, 0, 0xFFFF, 0x0A0A, 0x0A05}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
     end
 
     test "a proxy configured in IPv4-mapped form does not trust other addresses" do
-      configure("::ffff:10.23.56.5")
+      configure("::ffff:10.10.10.5")
 
-      assert run({10, 23, 56, 6}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
-               {10, 23, 56, 6}
+      assert run({10, 10, 10, 6}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+               {10, 10, 10, 6}
     end
 
     test "an IPv4-mapped CIDR keeps its host coverage" do
       configure("::ffff:10.0.0.0/104")
 
-      assert run({10, 23, 56, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
+      assert run({10, 10, 10, 5}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip ==
                {203, 0, 113, 7}
 
       assert run({11, 0, 0, 1}, [{"x-forwarded-for", "203.0.113.7"}]).remote_ip == {11, 0, 0, 1}

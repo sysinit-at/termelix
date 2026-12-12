@@ -99,7 +99,9 @@ echo "  admin, e2e ready"
 
 echo "hosts ($E2E_USER):"
 fetch_existing "$E2E_JAR"
-ensure_host "$E2E_JAR" "$(real_host e2e-local 127.0.0.1 '' '' false)"
+# The shell-layout spec asserts the host-actions menu follows the host's flags by checking that
+# "Open file browser" and "Open tunnels" are ABSENT for this fixture — so those two stay off here.
+ensure_host "$E2E_JAR" "$(real_host e2e-local 127.0.0.1 '' '' false | jq '.enableFileManager = false | .enableTunnel = false')"
 
 # Fake fleet addresses must stay in sync with scripts/e2e-net-aliases.sh. Port 2299 on every
 # entry: the sidebar shows only user@ip, and 2299 is what the stack sshd answers on, so the

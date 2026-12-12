@@ -3,12 +3,12 @@ defmodule TermelixWeb.CredentialController do
   Ports the `/credentials` surface: CRUD, folders, and the credential-usage endpoints the
   frontend calls (`credentials.ts` / `credentials-api.ts`).
 
-  Secret fields (`password`, `key`, `privateKey`, `keyPassword`, `publicKey`) are encrypted at
-  rest under the owning user's DEK. They are stripped from list/create responses (only presence
-  is implied by the shape); the single-credential fetch deliberately returns `password` /
-  `keyPassword` / `publicKey` for editing, plus `hasKey` / `hasKeyPassword` booleans — matching
-  the Node route. `privateKey`/`key` material is never returned. Ownership is enforced by the
-  context (every query is scoped to `current_user_id`).
+  Secret fields (`password`, `key`, `privateKey`, `keyPassword`) are encrypted at rest under the
+  owning user's DEK and are never returned by any route: the single-credential fetch adds only
+  the presence booleans `hasPassword` / `hasKey` / `hasKeyPassword` (CLAUDE.md, "Secrets are
+  write-only"; `secret_readback_sweep_test.exs`). The Node route returned `password` and
+  `keyPassword` for editing; this port does not. `publicKey` is public material and is returned.
+  Ownership is enforced by the context (every query is scoped to `current_user_id`).
 
   Note: the Node create/update paths run SSH keys through `parseSSHKey` to derive `publicKey` /
   `detectedKeyType` and to reject malformed keys. That parser is a separate deferred subsystem

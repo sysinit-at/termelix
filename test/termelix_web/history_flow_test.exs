@@ -10,7 +10,7 @@ defmodule TermelixWeb.HistoryFlowTest do
   import Ecto.Query, only: [from: 2]
 
   alias Termelix.{Accounts, History, Repo, Settings}
-  alias Termelix.Schema.Host
+  alias Termelix.Schema.{Host, RecentActivity}
 
   @password "correct horse battery staple"
 
@@ -70,6 +70,32 @@ defmodule TermelixWeb.HistoryFlowTest do
       assert echoed["id"] == 0
       assert echoed["command"] == "echo my secret"
       assert [] == history(token, host_id)
+    end
+
+    test "commands containing credentials are skipped without changing the response shape" do
+      {token, _} = register_and_login("alice")
+      host_id = create_host(token)
+
+      for command <- [
+            "GITHUB_TOKEN=example cli",
+            "curl -H 'Authorization: Bearer example' https://example.com",
+            "git clone https://user:example@example.com/repo"
+          ] do
+        assert %{"id" => 0, "command" => ^command} = save(token, host_id, command)
+      end
+
+      assert [] == history(token, host_id)
+    end
+
+    test "oversized numeric ids are rejected before reaching SQLite" do
+      {token, _} = register_and_login("alice")
+
+      for id <- [9_223_372_036_854_775_808, String.duplicate("9", 1000)] do
+        assert %{"error" => "Invalid request parameters"} =
+                 authed(token)
+                 |> post_json("/terminal/command_history", %{hostId: id, command: "ls"})
+                 |> json_response(400)
+      end
     end
 
     test "a globally disabled history echoes with id 0 without persisting", %{conn: _conn} do
@@ -230,6 +256,40 @@ defmodule TermelixWeb.HistoryFlowTest do
                |> json_response(400)
     end
 
+    test "missing host ids and malformed names preserve the 400 envelope" do
+      {token, _} = register_and_login("alice")
+      host_id = create_host(token)
+
+      for attrs <- [%{hostName: "web-1"}, %{hostId: host_id, hostName: ["web-1"]}] do
+        assert %{"error" => "Missing required fields: type, hostId, hostName"} =
+                 authed(token)
+                 |> post_json("/activity/log", Map.put(attrs, :type, "terminal"))
+                 |> json_response(400)
+      end
+    end
+
+    test "same-second activity is read and trimmed newest first and limits stay bounded" do
+      {token, user} = register_and_login("alice")
+      host_id = create_host(token)
+      rows = for _ <- 1..102, do: seed_activity(user.id, host_id)
+      newest = List.last(rows).id
+
+      assert length(History.list_activity(user.id, 500)) == 100
+      assert [%{id: ^newest}] = History.list_activity(user.id, 1)
+
+      for limit <- ["-1", String.duplicate("9", 100)] do
+        assert length(
+                 authed(token)
+                 |> get("/activity/recent", %{limit: limit})
+                 |> json_response(200)
+               ) == 20
+      end
+
+      assert History.trim_activity(user.id, 1) == 101
+      assert [%{id: ^newest}] = History.list_activity(user.id, 10)
+      assert History.trim_activity(user.id, 0) == 1
+    end
+
     test "logging an unowned host is a 404", %{conn: _conn} do
       {alice, _} = register_and_login("alice")
       {bob, _} = register_and_login("bob")
@@ -245,7 +305,7 @@ defmodule TermelixWeb.HistoryFlowTest do
       {token, user} = register_and_login("alice")
       host_id = create_host(token)
 
-      for _ <- 1..3, do: History.record_activity(user.id, "terminal", host_id, "web-1")
+      for _ <- 1..3, do: seed_activity(user.id, host_id)
 
       assert length(authed(token) |> get("/activity/recent", %{limit: "2"}) |> json_response(200)) ==
                2
@@ -259,7 +319,7 @@ defmodule TermelixWeb.HistoryFlowTest do
       {token, user} = register_and_login("alice")
       host_id = create_host(token)
 
-      for _ <- 1..3, do: History.record_activity(user.id, "terminal", host_id, "web-1")
+      for _ <- 1..3, do: seed_activity(user.id, host_id)
       assert History.trim_activity(user.id, 1) == 2
       assert length(History.list_activity(user.id, 50)) == 1
     end
@@ -268,7 +328,7 @@ defmodule TermelixWeb.HistoryFlowTest do
       {token, user} = register_and_login("alice")
       host_id = create_host(token)
 
-      for _ <- 1..3, do: History.record_activity(user.id, "terminal", host_id, "web-1")
+      for _ <- 1..3, do: seed_activity(user.id, host_id)
       assert History.trim_activity(user.id, 3) == 0
       assert History.trim_activity(user.id, 100) == 0
       assert length(History.list_activity(user.id, 50)) == 3
@@ -287,13 +347,23 @@ defmodule TermelixWeb.HistoryFlowTest do
       {alice, alice_user} = register_and_login("alice")
       {bob, _} = register_and_login("bob")
       host_id = create_host(alice)
-      History.record_activity(alice_user.id, "terminal", host_id, "web-1")
+      seed_activity(alice_user.id, host_id)
 
       assert [] == authed(bob) |> get("/activity/recent") |> json_response(200)
     end
   end
 
   # --- helpers --------------------------------------------------------------
+
+  defp seed_activity(user_id, host_id) do
+    Repo.insert!(%RecentActivity{
+      userId: user_id,
+      hostId: host_id,
+      type: "terminal",
+      hostName: "web-1",
+      timestamp: "2026-01-01 10:00:00"
+    })
+  end
 
   defp save(token, host_id, command) do
     authed(token)

@@ -210,13 +210,16 @@ defmodule Termelix.Oidc do
   @spec ensure_table() :: :ok
   def ensure_table do
     try do
-      :ets.new(@state_table, [
-        :named_table,
-        :public,
-        :set,
-        read_concurrency: true,
-        write_concurrency: true
-      ])
+      :ets.new(
+        @state_table,
+        [
+          :named_table,
+          :public,
+          :set,
+          {:read_concurrency, true},
+          {:write_concurrency, true}
+        ] ++ Termelix.EtsOwner.heir_opt()
+      )
 
       :ok
     rescue
@@ -243,7 +246,11 @@ defmodule Termelix.Oidc do
       backend_callback: Keyword.fetch!(opts, :backend_callback),
       frontend_origin: Keyword.fetch!(opts, :frontend_origin),
       remember_me: if(opts[:remember_me], do: true, else: false),
-      provider_db_id: opts[:provider_db_id]
+      provider_db_id: opts[:provider_db_id],
+      # The hash of the browser binder (`OidcController`), or nil for an app callback flow.
+      binder: opts[:binder],
+      # The challenge an app sent, or nil. With one, the redirect carries a code, not the token.
+      app_challenge: opts[:app_challenge]
     }
 
     enforce_cap(state)
@@ -329,6 +336,67 @@ defmodule Termelix.Oidc do
     end
   end
 
+  # --- app codes (GHSA-26mp-29jf-g3pw) ---------------------------------------
+  #
+  # An app that sent a challenge to `authorize` gets a one-time code in its redirect and trades
+  # it, with the verifier, for the session token (`OidcController.app_token/2`). The codes live
+  # in the flow-state table under a tuple key, so they share its sweep and its cap, and a
+  # `state` (always a binary) can never name one.
+
+  @app_code_ttl_ms 60_000
+
+  @doc """
+  Keep `token` for the holder of the verifier behind `challenge` and return the one-time code
+  that redeems it within 60 seconds. Only a hash of the code is stored.
+  """
+  @spec store_app_code(String.t(), String.t()) :: String.t()
+  def store_app_code(token, challenge) when is_binary(token) and is_binary(challenge) do
+    ensure_table()
+    code = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    key = app_code_key(code)
+
+    enforce_cap(key)
+    expires_at = System.monotonic_time(:millisecond) + @app_code_ttl_ms
+    :ets.insert(@state_table, {key, %{token: token, challenge: challenge}, expires_at})
+    code
+  end
+
+  @doc """
+  Trade `code` and `verifier` for the token: `{:ok, token}` or `:error`. The code is spent by
+  the first call that names it, whatever the verifier, so a wrong guess cannot be repeated.
+  """
+  @spec redeem_app_code(term(), term()) :: {:ok, String.t()} | :error
+  def redeem_app_code(code, verifier) when is_binary(code) and is_binary(verifier) do
+    ensure_table()
+
+    case :ets.take(@state_table, app_code_key(code)) do
+      [{_key, %{token: token, challenge: challenge}, expires_at}] ->
+        live? = System.monotonic_time(:millisecond) < expires_at
+
+        if live? and Plug.Crypto.secure_compare(app_challenge(verifier), challenge),
+          do: {:ok, token},
+          else: :error
+
+      [] ->
+        :error
+    end
+  end
+
+  def redeem_app_code(_code, _verifier), do: :error
+
+  @doc "The challenge an app sends for `verifier`: base64url of its SHA-256, without padding."
+  @spec app_challenge(String.t()) :: String.t()
+  def app_challenge(verifier),
+    do: Base.url_encode64(:crypto.hash(:sha256, verifier), padding: false)
+
+  @doc "Whether `value` has the shape of an app challenge (43 base64url characters)."
+  @spec valid_app_challenge?(term()) :: boolean()
+  def valid_app_challenge?(value),
+    do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, value)
+
+  defp app_code_key(code),
+    do: {:app_code, Base.encode16(:crypto.hash(:sha256, code), case: :lower)}
+
   @doc false
   @spec reset_states() :: :ok
   def reset_states do
@@ -355,22 +423,35 @@ defmodule Termelix.Oidc do
   # Both schemes, exactly like `resolve_app_callback/1` in `oidc_controller.ex:354-369`:
   # the shipped mobile app still registers the pre-rename `termix-mobile://` deep link, and
   # a scheme accepted there but rejected here redirects the client with no token, no error.
-  @mobile_schemes ["termelix-mobile:", "termix-mobile:"]
+  #
+  # The scheme is compared as `URI.parse/1` reads it, lower-cased, because that is what
+  # `resolve_app_callback/1` accepts. A prefix match on the raw string took `Termelix-Mobile://`
+  # for a browser origin.
+  @mobile_schemes ["termelix-mobile", "termix-mobile"]
 
   @doc "Whether a frontend origin is a token-callback target (mobile scheme or loopback)."
   @spec token_callback?(String.t()) :: boolean()
   def token_callback?(value) when is_binary(value) do
-    if String.starts_with?(value, @mobile_schemes) do
-      true
-    else
-      uri = URI.parse(value)
+    uri = URI.parse(value)
 
-      uri.scheme == "http" and uri.host in ["localhost", "127.0.0.1"] and
-        uri.path == @callback_path
-    end
+    uri.scheme in @mobile_schemes or
+      (uri.scheme == "http" and uri.host in ["localhost", "127.0.0.1"] and
+         uri.path == @callback_path)
   end
 
   def token_callback?(_), do: false
+
+  @doc """
+  Whether a frontend origin is an app's custom scheme. Any app on a device can register such a
+  scheme, so this flow must carry a challenge and gets a one-time code, never the token
+  (`OidcController`). The loopback target is not included: only the process that listens on
+  the port receives that redirect.
+  """
+  @spec app_scheme_callback?(term()) :: boolean()
+  def app_scheme_callback?(value) when is_binary(value),
+    do: URI.parse(value).scheme in @mobile_schemes
+
+  def app_scheme_callback?(_), do: false
 
   # --- token exchange + userinfo --------------------------------------------
 
@@ -386,8 +467,13 @@ defmodule Termelix.Oidc do
     }
 
     opts =
-      [form: form, headers: [{"accept", "application/json"}], retry: false, redirect: false] ++
-        req_options()
+      [
+        form: form,
+        headers: [{"accept", "application/json"}],
+        retry: false,
+        redirect: false,
+        connect_options: [transport_opts: tls_opts(config["ca_cert"])]
+      ] ++ req_options()
 
     case Req.post(config["token_url"], opts) do
       {:ok, %Req.Response{status: status, body: body}} when status in 200..299 ->
@@ -449,7 +535,7 @@ defmodule Termelix.Oidc do
         config
         |> userinfo_urls()
         |> Enum.reduce_while(base, fn url, acc ->
-          case fetch_userinfo(url, token) do
+          case fetch_userinfo(url, token, config["ca_cert"]) do
             {:ok, info} -> {:halt, Map.merge(acc || %{}, info)}
             :error -> {:cont, acc}
           end
@@ -493,8 +579,13 @@ defmodule Termelix.Oidc do
     end
   end
 
-  defp fetch_userinfo(url, access_token) do
-    case http_get_json(url, [{"authorization", "Bearer #{access_token}"}], nil) do
+  # `ca_cert` is the PROVIDER's (config["ca_cert"], threaded from `merge_userinfo_endpoint/3`)
+  # — unlike `fetch_github_userinfo/1` below, which is always the public CA store because
+  # api.github.com is never the self-hosted provider. Discovery, JWKS, and the token exchange
+  # above already thread it; this call was the one left on a literal `nil`, silently falling
+  # back to the OS trust store for a provider whose cert that store may not have.
+  defp fetch_userinfo(url, access_token, ca_cert) do
+    case http_get_json(url, [{"authorization", "Bearer #{access_token}"}], ca_cert) do
       {:ok, map} when is_map(map) -> {:ok, map}
       _ -> :error
     end
@@ -990,13 +1081,53 @@ defmodule Termelix.Oidc do
 
   # --- HTTP helper ----------------------------------------------------------
 
+  @doc """
+  Mint/Req `:transport_opts` for an outbound OIDC call: verify the peer against the
+  provider's own `ca_cert` (PEM) when configured, else the OS trust store — the same
+  fallback `Termelix.Ldap.EldapClient.ssl_options/1` uses for LDAPS/StartTLS. Without this, a
+  private-CA IdP fails every TLS call this module makes (discovery, JWKS, token exchange,
+  userinfo) with no hint why.
+  """
+  @spec tls_opts(String.t() | nil) :: keyword()
+  def tls_opts(ca_cert) do
+    [verify: :verify_peer, cacerts: cacerts(ca_cert)]
+  end
+
+  defp cacerts(ca_cert) do
+    case pem_cacerts(ca_cert) do
+      [] -> system_cacerts()
+      certs -> certs
+    end
+  end
+
+  defp pem_cacerts(pem) when is_binary(pem) and pem != "" do
+    pem
+    |> :public_key.pem_decode()
+    |> Enum.flat_map(fn
+      {:Certificate, der, _} -> [der]
+      _other -> []
+    end)
+  end
+
+  defp pem_cacerts(_pem), do: []
+
+  defp system_cacerts do
+    if function_exported?(:public_key, :cacerts_get, 0), do: :public_key.cacerts_get(), else: []
+  end
+
   # `redirect: false` on both calls: the URLs are admin-configured, but a 302/307 answer would
   # otherwise be followed with no re-vetting — and for `exchange_code` a 307 would re-POST the
   # `client_secret` to wherever the redirect points. A 3xx is just a non-2xx failure to the
   # callers, same as any other refused response.
-  defp http_get_json(url, headers, _ca_cert) do
+  defp http_get_json(url, headers, ca_cert) do
     opts =
-      [headers: headers, retry: false, redirect: false, receive_timeout: 5_000] ++ req_options()
+      [
+        headers: headers,
+        retry: false,
+        redirect: false,
+        receive_timeout: 5_000,
+        connect_options: [transport_opts: tls_opts(ca_cert)]
+      ] ++ req_options()
 
     case Req.get(url, opts) do
       {:ok, %Req.Response{status: status, body: body}} when status in 200..299 ->

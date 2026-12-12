@@ -16,7 +16,7 @@ defmodule Termelix.WsTicketsTest do
   test "a ticket verifies exactly once; the second consume is rejected" do
     ticket = WsTickets.mint("user-1", "ssh")
 
-    assert {:ok, "user-1"} = WsTickets.consume("ssh", ticket)
+    assert {:ok, "user-1", nil} = WsTickets.consume("ssh", ticket)
     assert :error = WsTickets.consume("ssh", ticket)
   end
 
@@ -25,15 +25,20 @@ defmodule Termelix.WsTicketsTest do
     ticket_b = WsTickets.mint("user-1", "ssh")
 
     assert ticket_a != ticket_b
-    assert {:ok, "user-1"} = WsTickets.consume("ssh", ticket_a)
-    assert {:ok, "user-1"} = WsTickets.consume("ssh", ticket_b)
+    assert {:ok, "user-1", nil} = WsTickets.consume("ssh", ticket_a)
+    assert {:ok, "user-1", nil} = WsTickets.consume("ssh", ticket_b)
   end
 
   test "a wrong-salt ticket is rejected WITHOUT consuming its jti" do
     ticket = WsTickets.mint("user-1", "ssh")
 
     assert :error = WsTickets.consume("other", ticket)
-    assert {:ok, "user-1"} = WsTickets.consume("ssh", ticket)
+    assert {:ok, "user-1", nil} = WsTickets.consume("ssh", ticket)
+  end
+
+  test "mint/3's session_id rides along to consume/2" do
+    ticket = WsTickets.mint("user-1", "ssh", "session-42")
+    assert {:ok, "user-1", "session-42"} = WsTickets.consume("ssh", ticket)
   end
 
   test "garbage and legacy (jti-less) payloads are rejected" do
@@ -54,7 +59,7 @@ defmodule Termelix.WsTicketsTest do
 
   test "sweep_expired removes only lapsed jtis" do
     ticket = WsTickets.mint("user-1", "ssh")
-    assert {:ok, "user-1"} = WsTickets.consume("ssh", ticket)
+    assert {:ok, "user-1", nil} = WsTickets.consume("ssh", ticket)
     now = System.monotonic_time(:millisecond)
 
     assert WsTickets.sweep_expired(now) == 0

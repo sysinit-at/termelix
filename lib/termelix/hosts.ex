@@ -12,12 +12,14 @@ defmodule Termelix.Hosts do
   require Logger
 
   alias Termelix.Repo
-  alias Termelix.Schema.Host
+  alias Termelix.Credentials
+  alias Termelix.Hosts.ProxyChain
+  alias Termelix.Schema.{Host, SshCredential}
   alias Termelix.Crypto.{UserKeyManager, DataCrypto, FieldCrypto}
   alias Termelix.SSH.KeyDecode
 
   @secret_fields ~w(password key keyPassword sudoPassword autostartPassword autostartKey
-                    autostartKeyPassword socks5Password)a
+                    autostartKeyPassword socks5Password socks5ProxyChainSecrets)a
 
   # Columns holding a private key. Both are format-checked on write — see
   # `validate_key_formats/1`.
@@ -26,6 +28,12 @@ defmodule Termelix.Hosts do
   # Boolean columns `bulk_update_hosts/3` may write. `folder` and `statsConfig` are allowed
   # too but are not plain flag flips — see the function.
   @bulk_fields ~w(pin enableTerminal enableTunnel enableFileManager enableTmuxMonitor)a
+
+  # Keys `merge_stats_config/3` must never let survive into the unencrypted `statsConfig`
+  # column, at any depth — the same set `TermelixWeb.HostParams.scrub_blob_secrets/1`
+  # strips from statsConfig/terminalConfig on the single-host create/update path, kept here
+  # too so the bulk path cannot merge one in behind that guard's back.
+  @blob_secret_keys ~w(sudoPassword password keyPassword)
 
   @doc """
   All of a user's hosts. With `decrypt: true` (default) secrets are decrypted in-memory
@@ -76,15 +84,58 @@ defmodule Termelix.Hosts do
   `{:error, :locked}` only when a secret is *actually* still sealed. A host that keeps no
   secrets here (agent forwarding, a credential the user has not attached) has nothing to leak,
   so it connects normally rather than being taken down with the vault.
+
+  A host whose own secrets are empty but which has a linked `credentialId` (`Credentials.
+  apply_to_host/3` nulls the host's own password/key/keyPassword when it attaches one) has its
+  auth filled in from that credential here, so the row `Termelix.SSH.Credential.from_host/2`
+  sees is connectable rather than always deriving `:auth: :none`. The credential is
+  owner-scoped and decrypted under the same DEK/`DATA_LOCKED` discipline as the host — a sealed
+  credential locks the connect the same way a sealed host does; a missing/foreign
+  `credentialId` (a dangling link) is not an error, it just leaves the host's own (empty)
+  secrets as they were.
   """
   @spec fetch_for_connect(integer() | String.t(), String.t()) ::
           {:ok, Host.t()} | {:error, :not_found | :locked}
   def fetch_for_connect(id, user_id) do
     case get_for_user(id, user_id) do
-      nil -> {:error, :not_found}
-      %Host{} = host -> if sealed?(host), do: {:error, :locked}, else: {:ok, host}
+      nil ->
+        {:error, :not_found}
+
+      %Host{} = host ->
+        if sealed?(host), do: {:error, :locked}, else: with_credential(host, user_id)
     end
   end
+
+  defp with_credential(%Host{credentialId: nil} = host, _user_id), do: {:ok, host}
+
+  defp with_credential(%Host{} = host, user_id) do
+    if own_secrets_blank?(host) do
+      case Credentials.fetch_for_connect(host.credentialId, user_id) do
+        {:ok, %SshCredential{} = cred} -> {:ok, apply_credential(host, cred)}
+        {:error, :locked} -> {:error, :locked}
+        {:error, :not_found} -> {:ok, host}
+      end
+    else
+      {:ok, host}
+    end
+  end
+
+  defp own_secrets_blank?(host) do
+    not (present?(host.password) or present?(host.key) or present?(host.keyPassword))
+  end
+
+  defp apply_credential(host, cred) do
+    %{
+      host
+      | authType: cred.authType,
+        password: cred.password,
+        key: cred.key,
+        keyPassword: cred.keyPassword
+    }
+  end
+
+  defp present?(v) when is_binary(v), do: String.trim(v) != ""
+  defp present?(_), do: false
 
   # Any encrypted column of `ssh_data` still holding an envelope after the decryption pass.
   defp sealed?(host) do
@@ -175,6 +226,7 @@ defmodule Termelix.Hosts do
       |> Map.put(:userId, user_id)
       |> Map.put_new(:createdAt, now)
       |> Map.put_new(:updatedAt, now)
+      |> split_proxy_chain(nil, nil)
 
     changeset = %Host{} |> Host.changeset(attrs) |> validate_key_formats()
 
@@ -206,7 +258,12 @@ defmodule Termelix.Hosts do
 
         %Host{} = host ->
           now = DateTime.utc_now() |> DateTime.to_iso8601()
-          attrs = Map.put(attrs, :updatedAt, now)
+
+          attrs =
+            attrs
+            |> Map.put(:updatedAt, now)
+            |> split_proxy_chain(host, user_id)
+
           provided_secrets = Enum.filter(@secret_fields, &Map.has_key?(attrs, &1))
           changeset = host |> Host.changeset(attrs) |> validate_key_formats()
 
@@ -217,6 +274,60 @@ defmodule Termelix.Hosts do
       end
     end)
   end
+
+  # A `socks5ProxyChain` given as nodes (a list, or JSON text from an internal caller) is split
+  # into the public column and the `socks5ProxyChainSecrets` attr, which `encrypt_secrets_in_place`
+  # then encrypts like any other secret. On update, nodes sent without a password keep the stored
+  # one (`ProxyChain.merge/3`). Absent key: nothing changes, the stored chain and secrets stand.
+  defp split_proxy_chain(attrs, stored, user_id) do
+    case Map.fetch(attrs, :socks5ProxyChain) do
+      {:ok, value} ->
+        {stored_public, stored_secrets} = stored_chain(stored, user_id)
+
+        {public, secrets} =
+          ProxyChain.merge(ProxyChain.from_param(value), stored_public, stored_secrets)
+
+        attrs
+        |> Map.put(:socks5ProxyChain, public)
+        |> Map.put(:socks5ProxyChainSecrets, secrets)
+
+      :error ->
+        attrs
+    end
+  end
+
+  defp stored_chain(nil, _user_id), do: {nil, nil}
+
+  defp stored_chain(%Host{socks5ProxyChainSecrets: secrets} = host, _user_id)
+       when secrets in [nil, ""],
+       do: {host.socks5ProxyChain, nil}
+
+  # The stored secrets are only decrypted when there are some. A secret that will not open is
+  # not guessed at: the write fails rather than silently dropping every node password.
+  defp stored_chain(%Host{} = host, user_id) do
+    dek = UserKeyManager.get_user_dek(user_id)
+
+    secrets =
+      FieldCrypto.decrypt_field(
+        host.socks5ProxyChainSecrets,
+        dek,
+        host.id,
+        "socks5ProxyChainSecrets"
+      )
+
+    {host.socks5ProxyChain, secrets}
+  end
+
+  @doc """
+  The host's SOCKS5 proxy chain with each node's decrypted password, in chain order.
+
+  Takes a host from `fetch_for_connect/2`. Nothing dials a chain yet (`Termelix.SSH.JumpChain`
+  covers one proxy), so this is the read a chain dialer must use: the API never returns the
+  passwords, and the plain column no longer holds them.
+  """
+  @spec proxy_chain_for_connect(Host.t()) :: [map()]
+  def proxy_chain_for_connect(%Host{} = host),
+    do: ProxyChain.with_secrets(host.socks5ProxyChain, host.socks5ProxyChainSecrets)
 
   @doc """
   Delete an owned host. Returns `{:ok, host}` or `{:error, :not_found}` when the host is not
@@ -303,6 +414,8 @@ defmodule Termelix.Hosts do
   defp put_folder(changes, _updates), do: changes
 
   defp merge_stats_config(user_id, owned, %{"statsConfig" => patch}) when is_map(patch) do
+    patch = scrub_blob_secrets(patch)
+
     Enum.flat_map(owned, fn host ->
       case decode_config(host.statsConfig) do
         {:ok, existing} ->
@@ -319,6 +432,23 @@ defmodule Termelix.Hosts do
   end
 
   defp merge_stats_config(_user_id, _owned, _updates), do: []
+
+  # RECURSIVE, matching `HostParams.scrub_blob_secrets/1`: a top-level-only drop would
+  # let a nested `{"widget":{"password":"x"}}` patch straight through `Map.merge/2`.
+  defp scrub_blob_secrets(config) when is_map(config) do
+    config
+    |> Enum.reject(fn {key, _value} -> blob_secret_key?(key) end)
+    |> Map.new(fn {key, value} -> {key, scrub_blob_secrets(value)} end)
+  end
+
+  defp scrub_blob_secrets(config) when is_list(config),
+    do: Enum.map(config, &scrub_blob_secrets/1)
+
+  defp scrub_blob_secrets(config), do: config
+
+  defp blob_secret_key?(key) when is_atom(key), do: blob_secret_key?(Atom.to_string(key))
+  defp blob_secret_key?(key) when is_binary(key), do: key in @blob_secret_keys
+  defp blob_secret_key?(_key), do: false
 
   # Ownership is re-stated in the per-host statement so the write can never widen beyond the
   # rows the batch query already proved are the caller's.

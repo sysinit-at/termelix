@@ -15,6 +15,7 @@ defmodule TermelixWeb.FileManagerMetaController do
   import TermelixWeb.ControllerHelpers
 
   alias Termelix.FileManagerMeta
+  alias Termelix.History
 
   @recent_limit 20
 
@@ -30,11 +31,15 @@ defmodule TermelixWeb.FileManagerMetaController do
 
   # POST /host/file_manager/recent  body {hostId, path, name?}
   def add_recent(conn, params) do
-    with {:ok, host_id, path} <- require_body(params) do
-      FileManagerMeta.upsert_recent(conn.assigns.current_user_id, host_id, path, params["name"])
+    user_id = conn.assigns.current_user_id
+
+    with {:ok, host_id, path} <- require_body(params),
+         true <- History.host_owned?(user_id, host_id) do
+      FileManagerMeta.upsert_recent(user_id, host_id, path, params["name"])
       json(conn, %{message: "Recent file added"})
     else
       {:error, :invalid_data} -> error(conn, 400, "Invalid data")
+      false -> error(conn, 404, "Host not found or access denied")
     end
   end
 
@@ -60,17 +65,15 @@ defmodule TermelixWeb.FileManagerMetaController do
 
   # POST /host/file_manager/pinned  body {hostId, path, name?}
   def add_pinned(conn, params) do
+    user_id = conn.assigns.current_user_id
+
     with {:ok, host_id, path} <- require_body(params),
-         :ok <-
-           FileManagerMeta.create_pinned(
-             conn.assigns.current_user_id,
-             host_id,
-             path,
-             params["name"]
-           ) do
+         true <- History.host_owned?(user_id, host_id),
+         :ok <- FileManagerMeta.create_pinned(user_id, host_id, path, params["name"]) do
       json(conn, %{message: "File pinned"})
     else
       {:error, :invalid_data} -> error(conn, 400, "Invalid data")
+      false -> error(conn, 404, "Host not found or access denied")
       :exists -> error(conn, 409, "File already pinned")
     end
   end
@@ -97,17 +100,15 @@ defmodule TermelixWeb.FileManagerMetaController do
 
   # POST /host/file_manager/shortcuts  body {hostId, path, name?}
   def add_shortcut(conn, params) do
+    user_id = conn.assigns.current_user_id
+
     with {:ok, host_id, path} <- require_body(params),
-         :ok <-
-           FileManagerMeta.create_shortcut(
-             conn.assigns.current_user_id,
-             host_id,
-             path,
-             params["name"]
-           ) do
+         true <- History.host_owned?(user_id, host_id),
+         :ok <- FileManagerMeta.create_shortcut(user_id, host_id, path, params["name"]) do
       json(conn, %{message: "Shortcut added"})
     else
       {:error, :invalid_data} -> error(conn, 400, "Invalid data")
+      false -> error(conn, 404, "Host not found or access denied")
       :exists -> error(conn, 409, "Shortcut already exists")
     end
   end

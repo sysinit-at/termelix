@@ -44,16 +44,26 @@ defmodule TermelixWeb.Endpoint do
     headers: %{"cache-control" => "public, max-age=31536000, immutable"},
     raise_on_missing_only: code_reloading?
 
-  # Serve the built React SPA (priv/static/spa) at the root origin. Its index.html
-  # references ./assets/*, so assets must live at /assets. Unmatched GET routes fall
-  # through to the SPA fallback controller (client-side routing).
+  # The terminal font. It keeps its name across releases, so it cannot be immutable like the
+  # bundles above, but with only an etag the browser asked again on every page load, and the
+  # terminal drew in a fallback font until the 304 came back. A day of freshness, then the
+  # cached copy is used at once while the browser revalidates in the background.
   plug Plug.Static,
     at: "/",
     from: {:termelix, "priv/static/spa"},
     brotli: not code_reloading?,
     gzip: not code_reloading?,
-    only: ~w(fonts icons images favicon.ico full-icon.png icon-mac.png icon.icns
-             icon.ico icon.png icon.svg manifest.json pdf.worker.min.js sw.js robots.txt),
+    only: ~w(fonts),
+    headers: %{"cache-control" => "public, max-age=86400, stale-while-revalidate=2592000"},
+    raise_on_missing_only: code_reloading?
+
+  # The remaining public files have stable names and use ordinary revalidation.
+  plug Plug.Static,
+    at: "/",
+    from: {:termelix, "priv/static/spa"},
+    brotli: not code_reloading?,
+    gzip: not code_reloading?,
+    only: TermelixWeb.public_paths(),
     raise_on_missing_only: code_reloading?
 
   # Code reloading can be explicitly enabled under the
@@ -67,30 +77,44 @@ defmodule TermelixWeb.Endpoint do
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
   plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
+    parsers: [
+      :urlencoded,
+      # Plug's 8 MB multipart default for every route. This runs before routing and before
+      # authentication, so a larger limit here applies to anonymous requests on any path.
+      # `uploadFileStream` passes this parser and is parsed by the router's `:upload` pipeline
+      # after `:authenticated` (see `TermelixWeb.MultipartParser`).
+      TermelixWeb.MultipartParser,
+      :json
+    ],
     pass: ["*/*"],
     json_decoder: Phoenix.json_library()
 
-  # Sentry's defaults only know "password"/"passwd"/"secret"
-  # (deps/sentry/lib/sentry/scrubber.ex:78), which misses every secret name this app uses:
-  # `key`, `keyPassword`, `sudoPassword`, `client_secret`. `Termelix.Redaction` owns that list.
-  #
-  # BOTH scrubbers are needed. The body one alone filtered `?token=`/`?ticket=` out of `data`
-  # and then let Sentry report them verbatim in `request.url` — and this app deliberately puts
-  # live credentials there, because the in-WebView terminal socket cannot set headers. Sentry
-  # derives `query_string` from the same URL, so the url_scrubber covers both fields.
-  plug Sentry.PlugContext,
+  # Credentials travel in headers, payloads and WebView socket URLs. Sentry
+  # derives query_string from the URL separately from the decoded parameters.
+  plug :sentry_context,
     body_scrubber: {Termelix.Redaction, :scrub_body, []},
     url_scrubber: {Termelix.Redaction, :scrub_url, []},
     header_scrubber: {Termelix.Redaction, :scrub_headers, []}
+
+  # With no DSN the SDK cannot report events. Avoid fetching cookies, copying
+  # request bodies and parsing URLs on every request in that configuration.
+  defp sentry_context(conn, opts) do
+    if Termelix.ErrorReporting.available?(), do: Sentry.PlugContext.call(conn, opts), else: conn
+  end
 
   plug Plug.Head
   plug :secure_browser_headers
 
   # Function plug wrapper: `put_secure_browser_headers/2` lives in Phoenix.Controller and
   # endpoints don't import it.
-  defp secure_browser_headers(conn, opts),
-    do: Phoenix.Controller.put_secure_browser_headers(conn, opts)
+  defp secure_browser_headers(conn, opts) do
+    # Dynamic responses can carry session tokens, terminal output or files.
+    # Plug.Static has already served assets. The SPA and CLI set their own policy.
+    conn
+    |> Phoenix.Controller.put_secure_browser_headers(opts)
+    |> Plug.Conn.put_resp_header("cache-control", "no-store")
+    |> Plug.Conn.put_resp_header("referrer-policy", "strict-origin")
+  end
 
   plug Plug.Session, @session_options
 

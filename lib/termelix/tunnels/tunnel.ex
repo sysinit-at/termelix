@@ -14,7 +14,8 @@ defmodule Termelix.Tunnels.Tunnel do
 
   Lifecycle / status (`connecting` → `connected`, or `waiting` → retry, or `failed`) is tracked
   in the Registry value so the control plane can read it without a round-trip, and every change
-  is announced on the `"tunnels:status"` PubSub topic for the SSE stream. The connection is
+  is announced on both the global `"tunnels:status"` PubSub topic and the owner's
+  `Termelix.Tunnels.user_topic/1` (which is the one the SSE stream reads). The connection is
   monitored; a drop auto-reconnects with bounded exponential backoff up to `max_retries`.
   Authentication failures are terminal (no retry), matching the Node classifier.
 
@@ -47,7 +48,6 @@ defmodule Termelix.Tunnels.Tunnel do
   alias Termelix.SSH.ConnectOpts
 
   @registry Termelix.Tunnels.Registry
-  @topic "tunnels:status"
 
   @connect_timeout 15_000
   @tunnel_timeout 15_000
@@ -68,7 +68,8 @@ defmodule Termelix.Tunnels.Tunnel do
           required(:connect_to_port) => non_neg_integer(),
           required(:max_retries) => non_neg_integer(),
           required(:retry_interval) => pos_integer(),
-          required(:conn_opts) => map()
+          required(:conn_opts) => map(),
+          required(:auth_session_id) => String.t() | nil
         }
 
   # --- public API -----------------------------------------------------------
@@ -97,8 +98,26 @@ defmodule Termelix.Tunnels.Tunnel do
 
     # Wedged inside `:ssh`. Unbounded here would make revocation hostage to the slowest
     # tunnel: one stuck forward would leave every LATER tunnel of a revoked user still up.
+    #
+    # `:kill` is not trappable, so `terminate/2` — and its own synchronous
+    # `Registry.unregister/2` — never runs for this pid. This process could not do that
+    # unregister on the dying pid's behalf even if it tried: `Registry.unregister/2` only
+    # ever removes entries for the CALLING process. Waiting (bounded) for our own monitor's
+    # `:DOWN` at least guarantees the pid is actually gone before `stop/1` returns, rather
+    # than returning the instant the kill SIGNAL is sent (which is async and does not imply
+    # the target has processed it yet). What is left after that — the `{user_id, name}` key
+    # staying claimed until Registry's own separate `:DOWN`-triggered cleanup gets to it — is
+    # `Tunnels.connect/2`'s to close, with a couple of bounded retries on `:name_taken`.
     :exit, _ ->
+      ref = Process.monitor(pid)
       Process.exit(pid, :kill)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+      after
+        1_000 -> Process.demonitor(ref, [:flush])
+      end
+
       :ok
   end
 
@@ -322,7 +341,7 @@ defmodule Termelix.Tunnels.Tunnel do
   end
 
   defp ssh_connect(opts) do
-    host = String.to_charlist(opts.host)
+    host = ConnectOpts.dial_host(opts.host)
 
     # The `:tunnel` profile deliberately carries no `idle_time`: this connection sits with zero
     # channels open whenever no TCP client is using the forward, so the data-plane backstop
@@ -392,12 +411,20 @@ defmodule Termelix.Tunnels.Tunnel do
   # The Registry key: tunnel names are only unique per user.
   defp key(state), do: {state.user_id, state.name}
 
+  # Announced on the global topic AND on the owner's own (`Termelix.Tunnels.broadcast_status/3`)
+  # — the SSE stream listens only to the latter, so one user's retry storm no longer makes every
+  # other user's stream recompute its snapshot.
   defp broadcast(state) do
-    Phoenix.PubSub.broadcast(Termelix.PubSub, @topic, {:tunnel_status, state.name, state.status})
+    Termelix.Tunnels.broadcast_status(state.user_id, state.name, state.status)
   end
 
   defp meta(state) do
-    %{user_id: state.user_id, host_id: state.host_id, status: render(state)}
+    %{
+      user_id: state.user_id,
+      host_id: state.host_id,
+      status: render(state),
+      auth_session_id: state.auth_session_id
+    }
   end
 
   # The `TunnelStatus` wire shape the React frontend consumes (`types/index.ts`): lowercase
@@ -458,11 +485,7 @@ defmodule Termelix.Tunnels.Tunnel do
 
   # --- small helpers --------------------------------------------------------
 
-  defp safe_close(conn) do
-    :ssh.close(conn)
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
-  end
+  # Detached and bounded rather than a direct `:ssh.close/1` call — see `Termelix.SSH.Close`
+  # for why: a half-open connection's close can block forever.
+  defp safe_close(conn), do: Termelix.SSH.Close.bounded(conn)
 end

@@ -78,7 +78,7 @@ defmodule Termelix.SSH.Socks5 do
 
   defp open(proxy, timeout) do
     :gen_tcp.connect(
-      String.to_charlist(proxy.host),
+      Termelix.SSH.ConnectOpts.dial_host(proxy.host),
       proxy.port,
       [:binary, {:active, false}, {:packet, 0}],
       timeout

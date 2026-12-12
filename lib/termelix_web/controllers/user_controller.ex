@@ -4,11 +4,11 @@ defmodule TermelixWeb.UserController do
 
   import Plug.Conn
   import TermelixWeb.AuthHelpers
-  import TermelixWeb.ControllerHelpers, only: [client_ip: 1]
 
-  alias Termelix.{Accounts, RateLimiter, WsTickets}
+  import TermelixWeb.ControllerHelpers,
+    only: [auth_session_id: 1, client_ip: 1, login_protection_refusal: 2]
 
-  @day 86_400
+  alias Termelix.{Accounts, LoginProtection, RateLimiter, WsTickets}
 
   # Scopes a `POST /users/ws-ticket` request may mint a WebSocket ticket for. Each maps to a
   # `"#{scope}_ws"` Phoenix.Token salt the matching WS-upgrade controller verifies.
@@ -69,9 +69,11 @@ defmodule TermelixWeb.UserController do
   def login(conn, params) do
     username = params["username"]
     password = params["password"]
-    remember_me = params["rememberMe"] == true
+    remember_me = Accounts.effective_remember_me(params["rememberMe"])
 
-    if is_nil(username) or is_nil(password) do
+    # Strings only: a JSON number or object went on to `String.downcase/1` and `Bcrypt` and
+    # answered 500.
+    if not is_binary(username) or not is_binary(password) do
       error(conn, 400, "Invalid username or password")
     else
       ip = remote_ip_string(conn)
@@ -86,10 +88,19 @@ defmodule TermelixWeb.UserController do
           })
 
         :ok ->
-          if Accounts.password_login_allowed?() do
-            do_login(conn, ip, username, password, remember_me)
-          else
-            error(conn, 403, "Password authentication is currently disabled")
+          # The DB-backed brute-force layer sits alongside the RateLimiter above: once its fast
+          # per-IP+username window passes, this checks the durable per-IP block and per-account
+          # lockout, with its own 429/403 contract.
+          case LoginProtection.check(ip, username) do
+            :ok ->
+              if Accounts.password_login_allowed?() do
+                do_login(conn, ip, username, password, remember_me)
+              else
+                error(conn, 403, "Password authentication is currently disabled")
+              end
+
+            refusal ->
+              login_protection_refusal(conn, refusal)
           end
       end
     end
@@ -99,19 +110,23 @@ defmodule TermelixWeb.UserController do
     case Accounts.authenticate(username, password) do
       {:error, :not_found} ->
         RateLimiter.record_login_failure(ip, username)
+        LoginProtection.record_failure(ip, username)
         error(conn, 401, "Invalid username or password")
 
       {:error, :external_auth} ->
         RateLimiter.record_login_failure(ip, username)
+        LoginProtection.record_failure(ip, username)
         error(conn, 403, "This user uses external authentication")
 
       {:error, :invalid} ->
         RateLimiter.record_login_failure(ip, username)
+        LoginProtection.record_failure(ip, username)
         error(conn, 401, "Invalid username or password")
 
       {:ok, %{totpEnabled: true} = user} ->
         # 2FA required (trusted-device bypass not yet ported): return the interim token.
         RateLimiter.reset_login(ip, username)
+        LoginProtection.clear(ip, username)
         temp_token = Accounts.pending_totp_token(user)
 
         json(conn, %{
@@ -123,24 +138,22 @@ defmodule TermelixWeb.UserController do
 
       {:ok, user} ->
         RateLimiter.reset_login(ip, username)
-        issue_session(conn, user, remember_me)
+        LoginProtection.clear(ip, username)
+
+        if Accounts.totp_enrolment_required?(user),
+          do: totp_enrol_response(conn, user, remember_me),
+          else: issue_session(conn, user, remember_me)
     end
   end
 
   defp issue_session(conn, user, remember_me) do
-    ttl_seconds =
-      if remember_me, do: 30 * @day, else: Accounts.session_timeout_hours() * 3600
-
-    {device_type, device_info} = device(conn)
-    {:ok, token, _session} = Accounts.create_session(user, device_type, device_info, ttl_seconds)
+    {conn, token} = start_session(conn, user, remember_me)
 
     body =
       %{success: true, is_admin: user.isAdmin, username: user.username}
       |> maybe_put_token(conn, token)
 
-    conn
-    |> put_jwt_cookie(token, ttl_seconds)
-    |> json(body)
+    json(conn, body)
   end
 
   # GET /users/me
@@ -170,6 +183,10 @@ defmodule TermelixWeb.UserController do
       _ -> Accounts.revoke_all_sessions(conn.assigns.current_user.id)
     end
 
+    # Every step-up grace of the account goes on logout, not only this session's: logging out
+    # is a "stop trusting me" signal, and a grace is the cheapest thing to earn back.
+    Termelix.StepUp.revoke_user(conn.assigns.current_user.id)
+
     conn
     |> clear_jwt_cookie()
     |> json(%{success: true, message: "Logged out successfully"})
@@ -193,7 +210,7 @@ defmodule TermelixWeb.UserController do
   # page) without becoming an account-takeover vector — even a logged copy is dead after its one
   # upgrade (or 30s, whichever comes first).
   def ws_ticket(conn, %{"scope" => scope}) when scope in @ws_ticket_scopes do
-    ticket = WsTickets.mint(conn.assigns.current_user_id, scope)
+    ticket = WsTickets.mint(conn.assigns.current_user_id, scope, auth_session_id(conn))
     json(conn, %{ticket: ticket})
   end
 
@@ -210,8 +227,15 @@ defmodule TermelixWeb.UserController do
     do: json(conn, %{allowed: Accounts.registration_allowed?()})
 
   # GET /users/password-login-allowed
-  def password_login_allowed(conn, _params),
-    do: json(conn, %{allowed: Accounts.password_login_allowed?()})
+  # The login screen reads this before anyone signs in, so it also carries the public half of
+  # the login rules: whether to show the "remember me" checkbox, and for how many days it holds.
+  def password_login_allowed(conn, _params) do
+    json(conn, %{
+      allowed: Accounts.password_login_allowed?(),
+      rememberMeEnabled: Termelix.Settings.remember_me_enabled?(),
+      rememberMeDays: Termelix.Settings.remember_me_days()
+    })
+  end
 
   # --- helpers ---
 

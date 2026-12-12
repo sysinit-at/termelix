@@ -9,7 +9,7 @@ defmodule TermelixWeb.AlertRuleControllerTest do
 
   alias TermelixWeb.AlertRuleController
   alias Termelix.{Alerts, Repo}
-  alias Termelix.Schema.{User, Host}
+  alias Termelix.Schema.{AlertRuleChannel, User, Host}
 
   setup do
     %{user: make_user("alice"), other: make_user("bob")}
@@ -93,6 +93,19 @@ defmodule TermelixWeb.AlertRuleControllerTest do
       body = create(user, %{"triggerType" => "cpu_threshold"}) |> json_response(400)
       assert body["error"] == "name is required"
     end
+
+    test "rejects an oversized channels array before touching the database", %{user: user} do
+      body =
+        create(user, %{
+          "name" => "x",
+          "triggerType" => "cpu_threshold",
+          "channels" => Enum.to_list(1..100_000)
+        })
+        |> json_response(400)
+
+      assert body["error"] == "channels must include at most 50 ids"
+      assert Repo.aggregate(AlertRuleChannel, :count, :id) == 0
+    end
   end
 
   describe "index/2" do
@@ -149,6 +162,22 @@ defmodule TermelixWeb.AlertRuleControllerTest do
         |> json_response(400)
 
       assert body["error"] == "Invalid triggerType"
+    end
+
+    test "rejects an oversized channels array before touching the database", %{user: user} do
+      id = rule(user, "x")
+
+      body =
+        user
+        |> user_conn()
+        |> AlertRuleController.update(%{
+          "id" => to_string(id),
+          "channels" => Enum.to_list(1..100_000)
+        })
+        |> json_response(400)
+
+      assert body["error"] == "channels must include at most 50 ids"
+      assert Repo.aggregate(AlertRuleChannel, :count, :id) == 0
     end
 
     test "404 for another user's rule", %{user: user, other: other} do

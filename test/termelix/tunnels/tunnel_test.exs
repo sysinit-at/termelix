@@ -126,6 +126,36 @@ defmodule Termelix.Tunnels.TunnelTest do
       assert Tunnels.statuses_for_user(uid) == %{}
     end
 
+    test "stop_auth_session stops only the tunnel ONE auth session opened", ctx do
+      %{user_id: uid, host_id: hid, echo_port: echo} = ctx
+
+      params_a = %{
+        tunnel_params(hid, 0, echo)
+        | "name" => "auth-a-#{System.unique_integer([:positive])}"
+      }
+
+      params_b = %{
+        tunnel_params(hid, 0, echo)
+        | "name" => "auth-b-#{System.unique_integer([:positive])}"
+      }
+
+      name_a = params_a["name"]
+      name_b = params_b["name"]
+
+      assert {:ok, ^name_a} = Tunnels.connect(uid, params_a, "session-a")
+      assert_receive {:tunnel_status, ^name_a, :connected}, 15_000
+
+      assert {:ok, ^name_b} = Tunnels.connect(uid, params_b, "session-b")
+      assert_receive {:tunnel_status, ^name_b, :connected}, 15_000
+
+      assert Tunnels.stop_auth_session(uid, "session-a") == 1
+
+      assert Tunnels.lookup(name_a, uid) == nil
+      assert is_pid(Tunnels.lookup(name_b, uid))
+
+      Tunnels.disconnect(uid, name_b)
+    end
+
     test "the forward carries bytes to the echo server and back", ctx do
       %{user_id: uid, host_id: hid, echo_port: echo} = ctx
       params = tunnel_params(hid, 0, echo)
@@ -165,6 +195,40 @@ defmodule Termelix.Tunnels.TunnelTest do
       refute first == second
       refute Process.alive?(first)
       # Exactly one live tunnel remains under this name.
+      assert map_size(Tunnels.statuses_for_user(uid)) == 1
+
+      Tunnels.disconnect(uid, name)
+    end
+
+    test "two concurrent connects under the same new name both report success, not a 500", ctx do
+      %{user_id: uid, host_id: hid, echo_port: echo} = ctx
+      params = tunnel_params(hid, 0, echo)
+      name = params["name"]
+
+      # A genuine (not merely stale) `:name_taken` collision: two callers racing to connect
+      # the SAME never-before-used name (two tabs, a double-click) both find `lookup/2` nil
+      # (nothing registered yet) and both reach `start_new_tunnel/2` — one wins the
+      # `Registry.register/3` inside the new `Tunnel`'s `init/1`, the other collides for
+      # real. Before this fix, the loser's `{:error, :name_taken}` fell straight through
+      # `connect/2`'s catch-all to a generic 500 at the controller — the same error
+      # `Tunnel.stop/1`'s kill fallback leaves behind after a wedged reconnect, reproduced
+      # here deterministically rather than by racing an actual kill. Mapped the same way
+      # `{:already_started, pid}` already was, both callers see the tunnel they asked for as
+      # live.
+      [r1, r2] =
+        [
+          Task.async(fn -> Tunnels.connect(uid, params) end),
+          Task.async(fn -> Tunnels.connect(uid, params) end)
+        ]
+        |> Task.await_many(15_000)
+
+      assert {:ok, ^name} = r1
+      assert {:ok, ^name} = r2
+
+      assert_receive {:tunnel_status, ^name, :connected}, 15_000
+      assert is_pid(Tunnels.lookup(name, uid))
+      # Exactly one live tunnel remains — the loser did not leave a second, orphaned process
+      # or a phantom entry behind.
       assert map_size(Tunnels.statuses_for_user(uid)) == 1
 
       Tunnels.disconnect(uid, name)

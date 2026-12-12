@@ -136,7 +136,7 @@ defmodule TermelixWeb.SystemFlowTest do
     assert body["total_count"] == 1
     assert body["cached"] == false
     assert body["feed"]["title"] == "Termelix Releases"
-    assert body["feed"]["link"] == "https://github.com/Termelix-SSH/Termelix/releases"
+    assert body["feed"]["link"] == "https://github.com/sysinit-at/termelix/releases"
 
     [item] = body["items"]
     assert item["id"] == 42
@@ -287,11 +287,14 @@ defmodule TermelixWeb.SystemFlowTest do
     token = register_and_login(conn, "alice")
 
     # Cookie client: the token is read from the request cookie and echoed back.
-    assert %{"token" => ^token} =
-             Phoenix.ConnTest.build_conn()
-             |> Plug.Test.put_req_cookie("jwt", token)
-             |> get("/users/me/token")
-             |> json_response(200)
+    response =
+      Phoenix.ConnTest.build_conn()
+      |> Plug.Test.put_req_cookie("jwt", token)
+      |> get("/users/me/token")
+
+    assert %{"token" => ^token} = json_response(response, 200)
+    assert Plug.Conn.get_resp_header(response, "cache-control") == ["no-store"]
+    assert Plug.Conn.get_resp_header(response, "referrer-policy") == ["strict-origin"]
 
     # Bearer-only client: no cookie present → null (matches Node, which reads only the cookie).
     assert %{"token" => nil} = authed(token) |> get("/users/me/token") |> json_response(200)

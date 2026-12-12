@@ -1,26 +1,24 @@
-# Termelix — production image.
+# Termelix on the BEAM — production image.
 #
-# Stage 1 builds the React SPA from the frontend source (vendored in at build time via
-# the build context, see docker-compose.yml), stage 2 builds the Elixir release with the
-# SPA staged into priv/static/spa, stage 3 is a slim runtime.
+# Stage 1 builds the React SPA from the original Termelix frontend source (vendored in at
+# build time via the build context, see docker-compose.yml), stage 2 builds the Elixir
+# release with the SPA staged into priv/static/spa, stage 3 is a slim runtime.
 #
-# One container serves everything: the Phoenix endpoint serves the SPA and every API/WS
-# path on one port (where the original Termix stack needed nginx plus twelve Node services).
+# The single container replaces the original's nginx + 12 Node services: the Phoenix
+# endpoint serves the SPA and every API/WS path on one port.
 
 ARG ELIXIR_IMAGE=elixir:1.20-otp-29-slim
 
-# --- Stage 1: frontend (optional; skipped when priv/static/spa is pre-staged) -----------
+# --- Stage 1: frontend ------------------------------------------------------------------
 FROM node:24-slim AS frontend
 WORKDIR /src
-# The build expects the Termelix frontend source at ./frontend (git submodule or copy).
-COPY frontend/package*.json frontend/.npmrc* ./
-RUN npm install --ignore-scripts --no-audit --no-fund || true
+# The lockfile uses file:vendor/rimraf-compat, so it must be present at install time.
+COPY frontend/package.json frontend/package-lock.json frontend/.npmrc* ./
+COPY frontend/vendor/ ./vendor/
+RUN npm ci --include=dev --ignore-scripts --no-audit --no-fund
 COPY frontend/ ./
-RUN if [ -f package.json ]; then \
-      NODE_OPTIONS="--max-old-space-size=3072" npx vite build; \
-    else \
-      mkdir -p dist; \
-    fi
+COPY docker/build-spa.mjs ./
+RUN NODE_OPTIONS="--max-old-space-size=3072" node build-spa.mjs
 
 # Pre-compress, because `Plug.Static` is configured with `gzip: true`/`brotli: true` and those
 # options serve a `.gz`/`.br` sibling ONLY if one exists on disk — Vite emits neither. Without
@@ -34,15 +32,18 @@ RUN if [ -f package.json ]; then \
 # Compressing at BUILD time rather than per request: these files are immutable and
 # fingerprinted, so paying maximum-effort compression once is strictly better than paying a
 # cheaper compression on every request forever.
+#
+# `*.ttf` is the terminal font: not fingerprinted, but 2.7 MB per face raw and about half of
+# that compressed, and the terminal draws in a fallback font until it arrives.
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends brotli \
     && rm -rf /var/lib/apt/lists/* \
     && find dist -type f \
-         \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \
-            -o -name '*.json' -o -name '*.wasm' \) -size +1k \
+         \( -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \
+            -o -name '*.json' -o -name '*.wasm' -o -name '*.ttf' \) -size +1k \
          -exec gzip -9 -k {} + \
     && find dist -type f \
-         \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \
-            -o -name '*.json' -o -name '*.wasm' \) -size +1k \
+         \( -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \
+            -o -name '*.json' -o -name '*.wasm' -o -name '*.ttf' \) -size +1k \
          -exec brotli -q 11 -k {} +
 
 # --- Stage 2: release --------------------------------------------------------------------
@@ -56,7 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 RUN mix local.hex --force && mix local.rebar --force
 
 COPY mix.exs mix.lock ./
-RUN mix deps.get --only prod && mix deps.compile
+RUN mix deps.get --only prod --check-locked && mix deps.compile
 
 COPY config config
 COPY lib lib
@@ -64,7 +65,7 @@ COPY priv priv
 # `mix release` renders rel/env.sh.eex into the release; without this COPY it silently falls
 # back to the default all-commented env.sh and the hardening in it is lost.
 COPY rel rel
-# Stage the SPA (from stage 1, or the pre-staged priv/static/spa already copied above).
+# Stage only the SPA built from this checkout.
 COPY --from=frontend /src/dist/ priv/static/spa/
 
 RUN mix compile && mix release

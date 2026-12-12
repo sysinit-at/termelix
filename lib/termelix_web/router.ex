@@ -14,11 +14,44 @@ defmodule TermelixWeb.Router do
     plug TermelixWeb.Plugs.Cors
   end
 
+  # Raw bytes, not JSON. `downloadFileStream` answers `application/octet-stream` ("bin"), and
+  # the `:api` pipeline 406ed a client that asked for exactly that. JSON stays accepted because
+  # the error responses before the first chunk are JSON, and shipped clients send it.
+  pipeline :download do
+    plug :accepts, ["bin", "json"]
+    plug TermelixWeb.Plugs.Cors
+  end
+
+  # The multipart parser for `uploadFileStream`, after `:authenticated`. The endpoint leaves
+  # that route's body unread (`TermelixWeb.MultipartParser`), so an anonymous client cannot make
+  # the server write a 4 GB temp file. The limit is 4 GB because `Sftp.upload_file_stream/5`
+  # streams the temp file to the host, and the SPA sends files up to 1.5 GiB in one multipart
+  # request before it switches to chunks (`ssh-file-operations-api.ts`'s
+  # `CHUNK_THRESHOLD_BYTES`).
+  #
+  # The parser also runs the SFTP connect policy on the fields before the file part, so an upload
+  # the policy refuses is answered before its file is read (`TermelixWeb.Plugs.UploadMultipart`).
+  pipeline :upload do
+    plug TermelixWeb.Plugs.UploadMultipart,
+      length: 4_000_000_000,
+      before_file: {TermelixWeb.SftpPolicy, :check}
+  end
+
   # Non-human callers. A separate pipeline, not a fallback inside `:authenticated`: a JWT is
   # the user and an API key is a narrow slice of the user, and a plug that accepted either
   # would leave every handler responsible for remembering which one it got.
   pipeline :api_key do
     plug TermelixWeb.Plugs.ApiKeyAuth
+  end
+
+  # Agent-hook events. A THIRD credential kind, separate from both `:api_key` and
+  # `:authenticated`: a per-pane hook token that authorises lifecycle events for one pane and
+  # nothing else. Keeping it its own pipeline is why a chatty hook feed can never reach a
+  # key-scoped or a session-scoped surface.
+  pipeline :hook_token do
+    plug :accepts, ["json"]
+    plug TermelixWeb.Plugs.Cors
+    plug TermelixWeb.Plugs.HookTokenAuth
   end
 
   pipeline :authenticated do
@@ -58,12 +91,17 @@ defmodule TermelixWeb.Router do
     post "/login", UserController, :login
     post "/ldap/login", LdapController, :login
     post "/totp/verify-login", TotpController, :verify_login
+    # Enrol-only token from a login under the `totp_required` rule (checked in the action).
+    post "/totp/enrol/setup", TotpController, :enrol_setup
+    post "/totp/enrol/enable", TotpController, :enrol_enable
     get "/setup-required", UserController, :setup_required
     get "/registration-allowed", UserController, :registration_allowed
     get "/password-login-allowed", UserController, :password_login_allowed
     get "/sso-providers", SsoProviderController, :index
     get "/oidc/authorize", OidcController, :authorize
     get "/oidc/callback", OidcController, :callback
+    # An app trades the one-time code of its OIDC redirect for the session token.
+    post "/oidc/app-token", OidcController, :app_token
   end
 
   scope "/users", TermelixWeb do
@@ -87,6 +125,10 @@ defmodule TermelixWeb.Router do
     delete "/sessions/:sessionId", UserSessionController, :revoke_session
     get "/data-status", UserSessionController, :data_status
     post "/unlock-data", UserSessionController, :unlock_data
+
+    # Human step-up for the connect policy (docs/notes/HUMAN_CONNECT_POLICY.md). Full session
+    # only: `:authenticated` rejects a pendingTOTP interim token.
+    post "/step-up", StepUpController, :create
 
     # Trusted devices + the caller's OWN data export.
     get "/trusted-devices", TrustedDeviceController, :index
@@ -117,6 +159,29 @@ defmodule TermelixWeb.Router do
     delete "/delete-user", AdminController, :delete_user
   end
 
+  # Live runtime introspection. This node ships `RELEASE_DISTRIBUTION=none` on purpose
+  # (rel/env.sh.eex) and `Termelix.Console` boots a SEPARATE VM, so nothing could answer
+  # "what is this node holding open right now" — the question an operator has when RSS climbs
+  # or terminals stop opening. Every read here is lock-free (Registry / Process.info / ETS)
+  # so a wedged session cannot stall it, and it carries ids and counts only: it lists every
+  # user's session metadata, which is exactly why it is admin-only.
+  scope "/admin/ops", TermelixWeb do
+    pipe_through [:api, :authenticated, :admin_access]
+
+    get "/runtime", AdminOpsController, :runtime
+    delete "/sessions/:id", AdminOpsController, :kill_session
+  end
+
+  # DB-backed brute-force login protection admin surface — active IP blocks, account lockouts and
+  # recent failed attempts, plus manual clears. Same admin gate as the other operator surfaces.
+  scope "/admin/login-protection", TermelixWeb do
+    pipe_through [:api, :authenticated, :admin_access]
+
+    get "/", AdminLoginProtectionController, :index
+    delete "/ip-blocks/:ip", AdminLoginProtectionController, :delete_ip_block
+    delete "/lockouts/:username", AdminLoginProtectionController, :delete_lockout
+  end
+
   # Admin config surfaces — 403 body {"error": "Admin access required"}.
   scope "/users", TermelixWeb do
     pipe_through [:api, :authenticated, :admin_access]
@@ -125,6 +190,10 @@ defmodule TermelixWeb.Router do
     get "/error-reporting", AdminController, :error_reporting_status
     post "/error-reporting", AdminController, :set_error_reporting
 
+    # Login rules: remember me, session lifetime cap, idle sign-out, required TOTP.
+    get "/login-rules", LoginRulesController, :show
+    patch "/login-rules", LoginRulesController, :update
+
     # SSO provider management (the public login-screen list stays in the unauthenticated scope).
     get "/sso-providers/admin", SsoProviderController, :admin_index
     post "/sso-providers", SsoProviderController, :create
@@ -132,6 +201,10 @@ defmodule TermelixWeb.Router do
     delete "/sso-providers/:id", SsoProviderController, :delete
 
     post "/link-oidc-to-password", OidcController, :link_oidc_to_password
+
+    # Human connect policy step-up settings (StepUpController).
+    get "/human-step-up", StepUpController, :show_settings
+    post "/human-step-up", StepUpController, :update_settings
   end
 
   # The one route Node answers with {"error": "Admin privileges required"} — kept verbatim.
@@ -184,6 +257,53 @@ defmodule TermelixWeb.Router do
     post "/hosts/:hostId/dispatch", AgentController, :dispatch
     post "/hosts/:hostId/send-keys", AgentController, :send_keys
     post "/hosts/:hostId/wait", AgentController, :wait
+    post "/hosts/:hostId/wait-output", AgentController, :wait_output
+    post "/hosts/:hostId/dispatch-wait", AgentController, :dispatch_wait
+
+    # The awaiting-input inbox: list the panes this key's hosts are blocked on, and answer one.
+    get "/inbox", AgentController, :inbox_list
+    post "/inbox/:id/answer", AgentController, :inbox_answer
+
+    # The deliver-on-idle prompt queue: queue a single-line prompt for a busy pane, list what is
+    # queued, and cancel one before it delivers.
+    post "/hosts/:hostId/prompts", AgentController, :enqueue_prompt
+    get "/hosts/:hostId/prompts", AgentController, :list_queued
+    delete "/hosts/:hostId/prompts/:itemId", AgentController, :cancel_queued
+
+    # Feature 4: long-poll a pending web-approval (the escape hatch after a write/wait verb answered
+    # 202). NOT host-scoped — it authorizes on approval ownership. Approve/deny are the HUMAN door,
+    # under `/web-approvals`, never here.
+    post "/approvals/:id/wait", AgentController, :wait_approval
+
+    # The calling key's own recent actions (and dry runs), newest first, from the audit log.
+    # tmux:read, never approval-gated.
+    get "/history", AgentController, :history
+  end
+
+  # The `tmx` CLI and its checksum. No pipeline at all: a static script with no secret, fetched
+  # by a host that may not hold a key yet, by curl with whatever Accept header it sends.
+  scope "/agent", TermelixWeb do
+    get "/tmx", AgentScriptController, :script
+    get "/tmx.sha256", AgentScriptController, :checksum
+  end
+
+  # Ticket redemption (Feature 3). Behind `:api`, NOT `:api_key`: the ticket secret IS the
+  # credential presented, so there is no prior key to authenticate. Gated by `tickets_enabled`
+  # inside the controller (off => 404 kill switch). Redemption mints a ticket-derived agent key,
+  # which then works on the `/agent` + `/mcp` verbs below exactly like any other key.
+  scope "/agent", TermelixWeb do
+    pipe_through :api
+
+    post "/tickets/redeem", TicketRedemptionController, :redeem
+  end
+
+  # Ground-truth lifecycle events from an agent CLI's OWN hooks (Feature 1A). Its own door and
+  # its own credential: a per-pane hook token, not an API key and not a session. The endpoint is
+  # gated by `agent_hooks_enabled` inside the controller (off => 404 kill switch).
+  scope "/agent-hooks", TermelixWeb do
+    pipe_through :hook_token
+
+    post "/events", HookController, :event
   end
 
   # Model Context Protocol, so an agent can use Termelix as a native tool server rather than
@@ -194,6 +314,28 @@ defmodule TermelixWeb.Router do
     post "/", McpController, :rpc
   end
 
+  # The awaiting-input inbox — the human door. Per-user, ownership enforced in the context by
+  # the caller's own id. The agent door lives under `/agent/inbox` with the same core.
+  scope "/agent-inbox", TermelixWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/", AgentInboxController, :index
+    post "/:id/answer", AgentInboxController, :answer
+    post "/:id/acknowledge", AgentInboxController, :acknowledge
+    post "/:id/dismiss", AgentInboxController, :dismiss
+  end
+
+  # Out-of-band web approval — the HUMAN door (Feature 4). Per-user, ownership enforced in the
+  # context by the caller's own id. The agent long-polls under `/agent/approvals/:id/wait`; approve
+  # and deny (a person reproducing the code) live only here.
+  scope "/web-approvals", TermelixWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/", WebApprovalController, :index
+    post "/:id/approve", WebApprovalController, :approve
+    post "/:id/deny", WebApprovalController, :deny
+  end
+
   # API key management is a HUMAN action — minting an agent credential must never be something
   # an agent credential can do, or the scoping is decorative.
   scope "/api-keys", TermelixWeb do
@@ -202,6 +344,43 @@ defmodule TermelixWeb.Router do
     get "/", ApiKeyController, :index
     post "/", ApiKeyController, :create
     delete "/:id", ApiKeyController, :delete
+  end
+
+  # Access tickets (Feature 3). Minting is a HUMAN action behind `:authenticated` and authorized on
+  # the bound host in the context — never something a ticket or an agent key can do, or the scoping
+  # is decorative. Listings expose `secretPrefix` only, never the secret or its hash.
+  scope "/tickets", TermelixWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/", TicketController, :index
+    post "/", TicketController, :create
+    post "/:id/revoke", TicketController, :revoke
+  end
+
+  # Break-glass requests — the requester's own surface.
+  scope "/ticket-requests", TermelixWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/", TicketRequestController, :index
+    post "/", TicketRequestController, :create
+    post "/:id/activate", TicketRequestController, :activate
+  end
+
+  # Break-glass review — admin only, 403 body {"error": "Admin access required"}.
+  scope "/admin/ticket-requests", TermelixWeb do
+    pipe_through [:api, :authenticated, :admin_access]
+
+    get "/", TicketRequestController, :admin_index
+    post "/:id/approve", TicketRequestController, :approve
+    post "/:id/deny", TicketRequestController, :deny
+  end
+
+  # Ticket operator surface — admin view over every ticket, and the power to revoke any.
+  scope "/admin/tickets", TermelixWeb do
+    pipe_through [:api, :authenticated, :admin_access]
+
+    get "/", TicketController, :admin_index
+    post "/:id/revoke", TicketController, :admin_revoke
   end
 
   scope "/notification-channels", TermelixWeb do
@@ -245,6 +424,7 @@ defmodule TermelixWeb.Router do
     pipe_through [:api, :authenticated]
 
     get "/:id/content", SessionRecordingController, :content
+    get "/:id/index", SessionRecordingController, :index_json
     get "/:id", SessionRecordingController, :show
     delete "/:id", SessionRecordingController, :delete
     get "/", SessionRecordingController, :index
@@ -284,11 +464,24 @@ defmodule TermelixWeb.Router do
     delete "/host/:id/access/:accessId", RbacController, :revoke_host_access
   end
 
+  # The tunnel status stream is SSE, so it needs the `:sse` pipeline rather than `:api`.
+  #
+  # `:api` is `plug :accepts, ["json"]`, and a browser's native `EventSource` sends
+  # `Accept: text/event-stream` — which Phoenix answers with **406 Not Acceptable before the
+  # controller runs**. This endpoint has therefore never worked for a real browser client; the
+  # SPA's `EventSource` in `tunnel-api.ts` has been failing at the accept check and falling
+  # back to its poll since the route was written. `/events` uses `:sse` for exactly this
+  # reason. Declared before the `/ssh/tunnel` scope below so the more specific path wins.
+  scope "/ssh/tunnel", TermelixWeb do
+    pipe_through [:sse, :authenticated]
+
+    get "/status/stream", TunnelController, :status_stream
+  end
+
   scope "/ssh/tunnel", TermelixWeb do
     pipe_through [:api, :authenticated]
 
     get "/status", TunnelController, :status
-    get "/status/stream", TunnelController, :status_stream
     get "/status/:tunnel_name", TunnelController, :status_by_name
     post "/connect", TunnelController, :connect
     post "/disconnect", TunnelController, :disconnect
@@ -314,11 +507,22 @@ defmodule TermelixWeb.Router do
     delete "/db/host/:id", HostController, :delete
     post "/db/host/:id/wake", HostController, :wake
     patch "/bulk-update", HostController, :bulk_update
+    post "/bulk-import", HostImportController, :bulk_import
+    post "/ssh-config-import", HostImportController, :ssh_config_import
+    get "/db/hosts/export", HostImportController, :export
+    get "/tags", HostTagController, :index
 
     get "/folders", HostFolderController, :index
     put "/folders/rename", HostFolderController, :rename_folder
     put "/folders/metadata", HostFolderController, :update_metadata
     delete "/folders/:name/hosts", HostFolderController, :delete_hosts
+  end
+
+  # The instance-wide predefined host tags. Reading them is open to every signed-in user (above).
+  scope "/host", TermelixWeb do
+    pipe_through [:api, :authenticated, :admin_access]
+
+    put "/tags", HostTagController, :update
   end
 
   scope "/open-tabs", TermelixWeb do
@@ -357,6 +561,7 @@ defmodule TermelixWeb.Router do
     get "/ssh/status", FileManagerController, :status
     post "/ssh/keepalive", FileManagerController, :keepalive
     get "/ssh/listFiles", FileManagerController, :list_files
+    get "/ssh/resolvePath", FileManagerController, :resolve_path
     get "/ssh/readFile", FileManagerController, :read_file
     post "/ssh/writeFile", FileManagerController, :write_file
     post "/ssh/createFile", FileManagerController, :create_file
@@ -364,8 +569,18 @@ defmodule TermelixWeb.Router do
     delete "/ssh/deleteItem", FileManagerController, :delete_item
     put "/ssh/renameItem", FileManagerController, :rename_item
     put "/ssh/moveItem", FileManagerController, :move_item
-    post "/ssh/uploadFileStream", FileManagerController, :upload_file_stream
     post "/ssh/downloadFile", FileManagerController, :download_file
+  end
+
+  scope "/ssh/file_manager", TermelixWeb do
+    pipe_through [:api, :authenticated, :upload]
+
+    post "/ssh/uploadFileStream", FileManagerController, :upload_file_stream
+  end
+
+  scope "/ssh/file_manager", TermelixWeb do
+    pipe_through [:download, :authenticated]
+
     post "/ssh/downloadFileStream", FileManagerController, :download_file_stream
   end
 

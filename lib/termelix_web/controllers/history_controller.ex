@@ -26,6 +26,9 @@ defmodule TermelixWeb.HistoryController do
     ~r/passw(or)?d/i,
     ~r/\bsecret\b/i,
     ~r/\btoken\b/i,
+    ~r/_(?:token|secret|api_key)\s*=/i,
+    ~r/\bauthorization\s*:/i,
+    ~r{://[^\s/@:]+:[^\s/@]+@},
     ~r/\bapi.?key\b/i,
     ~r/PASS(WORD)?=/i,
     ~r/AWS_SECRET/i,
@@ -36,8 +39,6 @@ defmodule TermelixWeb.HistoryController do
     ~r/curl\b.*-u\s/i,
     ~r/export\b.*(?:PASSWORD|SECRET|TOKEN|KEY)=/i
   ]
-
-  @activity_types ~w(terminal file_manager server_stats tunnel)
 
   # --- command history ------------------------------------------------------
 
@@ -57,13 +58,13 @@ defmodule TermelixWeb.HistoryController do
         {:ok, host_id} ->
           trimmed = String.trim(command)
 
+          enabled = History.command_history_flag(user_id, host_id)
+
           cond do
-            # Same ownership gate as log_activity/2 below: a caller must not record (or even
-            # echo) commands against a host they do not own.
-            not History.host_owned?(user_id, host_id) ->
+            is_nil(enabled) ->
               error(conn, 404, "Host not found or access denied")
 
-            suppress_save?(user_id, host_id, trimmed) ->
+            not enabled or not history_enabled?() or sensitive?(trimmed) ->
               conn |> put_status(201) |> json(skipped_record(user_id, host_id, trimmed))
 
             true ->
@@ -134,37 +135,30 @@ defmodule TermelixWeb.HistoryController do
 
   # POST /activity/log
   def log_activity(conn, params) do
-    user_id = conn.assigns.current_user_id
     type = params["type"]
-    host_id = params["hostId"]
-    host_name = params["hostName"]
 
-    # An unparsable hostId was never a valid host id — treat it like a nonexistent one.
     host_id =
-      case parse_id(host_id) do
+      case parse_id(params["hostId"]) do
         {:ok, id} -> id
         :error -> nil
       end
 
-    cond do
-      not truthy?(type) or not truthy?(params["hostId"]) or not truthy?(host_name) ->
-        error(conn, 400, "Missing required fields: type, hostId, hostName")
+    case History.log_activity(conn.assigns.current_user_id, host_id, params) do
+      {:ok, record} ->
+        json(conn, %{message: "Activity logged", id: record.id})
 
-      type not in @activity_types ->
+      {:error, :not_found} ->
+        error(conn, 404, "Host not found or access denied")
+
+      {:error, %Ecto.Changeset{errors: [type: _]}} when type not in [nil, false, 0, ""] ->
         error(
           conn,
           400,
-          "Invalid activity type. Must be 'terminal', 'file_manager', 'server_stats', " <>
-            "or 'tunnel'"
+          "Invalid activity type. Must be 'terminal', 'file_manager', 'server_stats', or 'tunnel'"
         )
 
-      is_nil(host_id) or not History.host_owned?(user_id, host_id) ->
-        error(conn, 404, "Host not found or access denied")
-
-      true ->
-        record = History.record_activity(user_id, type, host_id, host_name)
-        History.trim_activity(user_id, 100)
-        json(conn, %{message: "Activity logged", id: record.id})
+      {:error, %Ecto.Changeset{}} ->
+        error(conn, 400, "Missing required fields: type, hostId, hostName")
     end
   end
 
@@ -175,15 +169,6 @@ defmodule TermelixWeb.HistoryController do
   end
 
   # --- helpers --------------------------------------------------------------
-
-  # A save is suppressed (echoed, not persisted) when the command looks sensitive, the global
-  # `command_history_enabled` setting is off, or the owned host opts out via
-  # `enable_command_history == false`. `or` short-circuits, so the host is only queried when
-  # the cheaper checks pass — matching the Node route's ordering.
-  defp suppress_save?(user_id, host_id, command) do
-    sensitive?(command) or not history_enabled?() or
-      History.command_history_flag(user_id, host_id) == false
-  end
 
   defp sensitive?(command), do: Enum.any?(@sensitive_patterns, &Regex.match?(&1, command))
 
@@ -202,18 +187,10 @@ defmodule TermelixWeb.HistoryController do
     %{id: 0, userId: user_id, hostId: host_id, command: command, executedAt: History.iso_now()}
   end
 
-  # `Number(req.query.limit) || 20`: absent, non-numeric, or zero falls back to 20.
+  # Negative LIMIT means "unlimited" in SQLite. Invalid limits use the dashboard default.
   defp parse_limit(value) do
-    case value do
-      v when is_integer(v) and v != 0 -> v
-      v when is_binary(v) -> parse_limit_string(v)
-      _ -> 20
-    end
-  end
-
-  defp parse_limit_string(value) do
-    case Integer.parse(value) do
-      {n, _rest} when n != 0 -> n
+    case parse_id(value) do
+      {:ok, n} when n > 0 -> n
       _ -> 20
     end
   end

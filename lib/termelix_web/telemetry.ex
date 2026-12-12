@@ -163,6 +163,27 @@ defmodule TermelixWeb.Telemetry do
       # VM stalls reported by Termelix.SystemMonitor
       counter("termelix.vm.monitor.count", tags: [:kind]),
 
+      # Capacity refusals. The `max_children` bounds and per-user caps have always existed;
+      # until this counter, the only evidence one had fired was a user seeing a raw atom in an
+      # error frame. Tagged by resource so "the node is at capacity" is distinguishable from
+      # "SSH is broken", which is the distinction an operator actually needs at 3am.
+      # `scope` separates a per-account cap the user can clear themselves from a node-wide
+      # bound only an operator can move; `limit` is nil for the node-wide ones, which are
+      # configured on the DynamicSupervisor and not readable from the refusing module.
+      #
+      # Fed by three refusal paths and only those: the per-user and node-wide terminal-session
+      # caps (`Termelix.Terminal.SessionManager`) and a full SSH connection pool
+      # (`Termelix.SSH.Pool`). The tunnel, tmux-watcher, control-mode and reachability
+      # supervisors also refuse at their caps and emit nothing, so a flat counter means "none
+      # of those three fired", not "the node refused nothing".
+      counter("termelix.overload.count",
+        tags: [:resource, :scope],
+        description: "Requests refused by a capacity cap, by resource and whose cap it was"
+      ),
+
+      # Host-level alarms from Termelix.HostAlarms (:os_mon disksup on the data volume).
+      counter("termelix.host.alarm.count", tags: [:kind, :state]),
+
       # Runtime gauges from periodic_measurements/0
       last_value("termelix.runtime.stats.terminal_sessions"),
       last_value("termelix.runtime.stats.ssh_pool_conns"),

@@ -85,6 +85,31 @@ defmodule Termelix.SSH.ClientTest do
     assert down_reason in [:normal, :noproc]
   end
 
+  test "terminate/2 does not wedge on a connection whose :ssh.close never returns", %{
+    port: port
+  } do
+    {:ok, client} = Client.start_link(conn_opts(port))
+    assert_receive {:ssh_ready}, 10_000
+
+    Application.put_env(:termelix, :ssh_close_fun, fn _conn ->
+      # Models a half-open connection wedged inside `:ssh.close/1` (a gen_statem call with
+      # an `:infinity` timeout) — without `Termelix.SSH.Close`'s bound, `terminate/2` never
+      # returns and `GenServer.stop/1` below would hang until ITS OWN default 5 s timeout.
+      receive do
+      end
+    end)
+
+    on_exit(fn -> Application.delete_env(:termelix, :ssh_close_fun) end)
+
+    ref = Process.monitor(client)
+    task = Task.async(fn -> Client.close(client) end)
+
+    # `Termelix.SSH.Close`'s bound is 1 s; a generous margin above it still proves
+    # `terminate/2` returned on its own rather than on `GenServer.stop/1`'s 5 s timeout.
+    assert Task.await(task, 2_000) == :ok
+    assert_receive {:DOWN, ^ref, :process, ^client, :normal}, 500
+  end
+
   test "cleans up the zombie session when the connection handler dies", %{port: port} do
     {:ok, client} = Client.start_link(conn_opts(port))
     assert_receive {:ssh_ready}, 10_000

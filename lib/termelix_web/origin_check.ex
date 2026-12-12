@@ -19,9 +19,18 @@ defmodule TermelixWeb.OriginCheck do
   def allowed?(conn) do
     case get_req_header(conn, "origin") do
       [] -> true
-      [origin | _] -> same_origin?(origin, conn) or origin in configured_origins()
+      [origin | _] -> same_origin?(origin, conn) or configured?(origin)
     end
   end
+
+  @doc """
+  Whether `origin` (an exact `scheme://host[:port]` string, no trailing slash) is one of the
+  `ALLOWED_ORIGINS` entries — the same allowlist `allowed?/1` checks, exposed standalone for
+  callers that only have an origin string and no live connection to compare it against (e.g.
+  vetting a client-supplied `Referer` before trusting it as a redirect target).
+  """
+  @spec configured?(String.t()) :: boolean()
+  def configured?(origin), do: origin in configured_origins()
 
   defp same_origin?(origin, conn) do
     case URI.parse(origin) do

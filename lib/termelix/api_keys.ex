@@ -60,18 +60,25 @@ defmodule Termelix.ApiKeys do
   than an error), and a host the user does not own is rejected rather than dropped, because
   quietly issuing a key narrower than what was asked for is how a broken automation gets
   debugged for an hour.
+
+  `opts[:token_prefix]` overrides the `tmx_` scheme (default). Ticket redemption mints a
+  "ticket-derived key" with the `tmxk_` prefix through this seam, so a derived key is a REAL
+  `api_keys` row that every existing key path — authenticate, `Agent.authorize`, `reauthorize/1`,
+  the usage buffer, the revocation sweep — handles unchanged, while `ticket_derived?/1` still tells
+  the two kinds apart for the human-facing listing.
   """
-  @spec create(String.t(), map()) :: {:ok, ApiKey.t(), String.t()} | {:error, term()}
-  def create(user_id, attrs) do
+  @spec create(String.t(), map(), keyword()) :: {:ok, ApiKey.t(), String.t()} | {:error, term()}
+  def create(user_id, attrs, opts \\ []) do
     name = attrs |> Map.get(:name, Map.get(attrs, "name")) |> to_string() |> String.trim()
     scopes = attrs |> Map.get(:scopes, Map.get(attrs, "scopes", [])) |> List.wrap()
     host_ids = attrs |> Map.get(:host_ids, Map.get(attrs, "hostIds", [])) |> List.wrap()
     expires_at = Map.get(attrs, :expires_at, Map.get(attrs, "expiresAt"))
+    token_prefix = Keyword.get(opts, :token_prefix, @prefix)
 
     with :ok <- validate_name(name),
          :ok <- validate_scopes(scopes),
          {:ok, host_ids} <- validate_hosts(user_id, host_ids) do
-      token = generate_token()
+      token = generate_token(token_prefix)
 
       row = %ApiKey{
         id: Termelix.Id.generate(),
@@ -123,6 +130,30 @@ defmodule Termelix.ApiKeys do
 
   def authenticate(_token), do: {:error, :invalid}
 
+  @doc """
+  Re-read a key by id and re-check that it is still usable — the fresh read a deferred action
+  needs before it acts on a key it has been holding.
+
+  A stored `%ApiKey{}` struct's `isActive`/`expiresAt` are a snapshot from whenever it was loaded;
+  a key revoked or expired since then would still look live in memory. `Termelix.PromptQueue`
+  holds a key struct across the gap between enqueue and delivery precisely so it can re-run
+  authorization at flush — but only against current truth, which is this.
+
+  Distinguishes the three ways a key can be gone, because they mean different things to whoever is
+  debugging the agent: `:revoked` (the row exists but `isActive` is false — a deliberate
+  deactivation), `:expired` (past its `expiresAt`, same test as `authenticate/1`), and
+  `:not_found` (the row is gone). Unlike `authenticate/1` this takes an id, not a token, and never
+  touches the last-used buffer — it is a check, not a use.
+  """
+  @spec reauthorize(String.t()) :: {:ok, ApiKey.t()} | {:error, :expired | :revoked | :not_found}
+  def reauthorize(key_id) do
+    case Repo.get(ApiKey, key_id) do
+      nil -> {:error, :not_found}
+      %ApiKey{isActive: false} -> {:error, :revoked}
+      %ApiKey{} = key -> if expired?(key), do: {:error, :expired}, else: {:ok, key}
+    end
+  end
+
   @doc "Whether `key` carries `scope`."
   @spec has_scope?(ApiKey.t(), String.t()) :: boolean()
   def has_scope?(key, scope), do: scope in decode_list(key.scopes)
@@ -143,6 +174,26 @@ defmodule Termelix.ApiKeys do
   end
 
   def allows_host?(_key, _host_id), do: false
+
+  @doc """
+  The subset of `key`'s named host ids that its user still owns right now, as a `MapSet`.
+
+  Same authorization as `allows_host?/2` — named on the key AND currently owned by the key's
+  user — but as one query over the whole set instead of one `Repo.exists?` per host. Use this
+  when filtering a list of candidate hosts (an inbox, an overview); keep `allows_host?/2` for
+  checking a single host.
+  """
+  @spec owned_host_ids(ApiKey.t()) :: MapSet.t(integer())
+  def owned_host_ids(key) do
+    host_ids = decode_list(key.hostIds)
+
+    Repo.all(
+      from h in Termelix.Schema.Host,
+        where: h.userId == ^key.userId and h.id in ^host_ids,
+        select: h.id
+    )
+    |> MapSet.new()
+  end
 
   @doc "A user's keys, newest first. Never includes the token — there is none to include."
   @spec list_for_user(String.t()) :: [ApiKey.t()]
@@ -198,8 +249,20 @@ defmodule Termelix.ApiKeys do
 
   # --- internals --------------------------------------------------------------
 
-  defp generate_token,
-    do: @prefix <> Base.url_encode64(:crypto.strong_rand_bytes(@token_bytes), padding: false)
+  defp generate_token(prefix),
+    do: prefix <> Base.url_encode64(:crypto.strong_rand_bytes(@token_bytes), padding: false)
+
+  @doc """
+  Whether `key` is a ticket-derived key — one minted by `Termelix.AccessTickets` at redemption
+  rather than by a human at `POST /api-keys`. True when its token carries the `tmxk_` prefix OR its
+  name is a `ticket:<id>` binding. The human `/api-keys` listing excludes these so it stays a
+  listing of keys a person made; the redemption path relies on their being ordinary rows.
+  """
+  @spec ticket_derived?(ApiKey.t()) :: boolean()
+  def ticket_derived?(%ApiKey{keyPrefix: prefix, name: name}) do
+    String.starts_with?(to_string(prefix), "tmxk_") or
+      String.starts_with?(to_string(name), "ticket:")
+  end
 
   @doc false
   @spec hash(String.t()) :: String.t()

@@ -25,7 +25,7 @@ defmodule Termelix.FileManagerSessions do
   @spec ensure_table() :: :ok
   def ensure_table do
     try do
-      :ets.new(@table, [:named_table, :public, :set])
+      :ets.new(@table, [:named_table, :public, :set] ++ Termelix.EtsOwner.heir_opt())
       :ok
     rescue
       ArgumentError -> :ok

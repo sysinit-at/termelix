@@ -39,6 +39,9 @@ defmodule Termelix.RateLimiter do
   @register_limit 10
   @register_window_ms 60 * 60 * 1000
 
+  @oidc_limit 20
+  @oidc_window_ms 10 * 60 * 1000
+
   @doc """
   Create the ETS table if it does not exist yet. Idempotent: the `ArgumentError`
   raised when the named table already exists means another process beat us to it.
@@ -46,7 +49,12 @@ defmodule Termelix.RateLimiter do
   @spec ensure_table() :: :ok
   def ensure_table do
     try do
-      :ets.new(@table, [:named_table, :public, :set, {:write_concurrency, true}])
+      :ets.new(
+        @table,
+        [:named_table, :public, :set, {:write_concurrency, true}] ++
+          Termelix.EtsOwner.heir_opt()
+      )
+
       :ok
     rescue
       ArgumentError -> :ok
@@ -102,6 +110,77 @@ defmodule Termelix.RateLimiter do
   def record_orchestrate(user_id, host_id, now_ms \\ now()),
     do: record({:orchestrate, user_id, host_id}, @orchestrate_window_ms, now_ms)
 
+  # --- agent hooks (per token) -------------------------------------------------
+
+  @hook_limit 600
+  @hook_window_ms 60 * 1000
+
+  @doc """
+  `:ok` while this hook token is under its per-minute event budget, else
+  `{:error, retry_after_seconds}`.
+
+  A DELIBERATELY SEPARATE bucket family from `{:login, ...}` (and everything else): agent hooks
+  are high-frequency by nature — an event per tool call — and a chatty or runaway agent must
+  never be able to exhaust a shared limiter and lock a human out of login. Keyed on the token so
+  one pane's flood cannot starve another pane's events.
+  """
+  @spec check_hook(String.t(), integer()) :: :ok | {:error, pos_integer()}
+  def check_hook(token_id, now_ms \\ now()),
+    do: check({:hook, token_id}, @hook_limit, @hook_window_ms, now_ms)
+
+  @doc "Record one hook event against the token's budget."
+  @spec record_hook(String.t(), integer()) :: non_neg_integer()
+  def record_hook(token_id, now_ms \\ now()),
+    do: record({:hook, token_id}, @hook_window_ms, now_ms)
+
+  # --- ticket redemption (per IP) ----------------------------------------------
+
+  @ticket_redeem_limit 30
+  @ticket_redeem_window_ms 60 * 1000
+
+  @doc """
+  `:ok` while this IP is under the ticket-redemption budget, else `{:error, retry_after_seconds}`.
+
+  A DELIBERATELY SEPARATE bucket family from `{:login, ...}`: a redemption flood must never be able
+  to exhaust a shared limiter and lock a human out of login. Keyed on the IP, checked FIRST in the
+  redeem gate (before any DB lookup), so an attacker cannot spend the database probing secrets.
+  """
+  @spec check_ticket_redeem(String.t(), integer()) :: :ok | {:error, pos_integer()}
+  def check_ticket_redeem(ip, now_ms \\ now()),
+    do: check({:ticket_redeem, ip}, @ticket_redeem_limit, @ticket_redeem_window_ms, now_ms)
+
+  @doc "Record one ticket-redemption attempt against the IP's budget."
+  @spec record_ticket_redeem(String.t(), integer()) :: non_neg_integer()
+  def record_ticket_redeem(ip, now_ms \\ now()),
+    do: record({:ticket_redeem, ip}, @ticket_redeem_window_ms, now_ms)
+
+  # --- web approval (per user) -------------------------------------------------
+
+  @web_approval_limit 15
+  @web_approval_window_ms 10 * 60 * 1000
+
+  @doc """
+  `:ok` while this user is under the web-approval attempt budget, else `{:error, retry_after}`.
+
+  A DELIBERATELY SEPARATE bucket family from `{:login, ...}` (and the TOTP/reauth ones): guessing an
+  approval code is an action on an ALREADY-authenticated session, so spending it on the login bucket
+  would let a fumbled approval lock the owner out of the front door. Keyed on the user — the threat
+  is someone with a stolen session cookie, who can rotate source addresses freely — exactly as
+  `check_reauth/2` is.
+  """
+  @spec check_web_approval(String.t(), integer()) :: :ok | {:error, pos_integer()}
+  def check_web_approval(user_id, now_ms \\ now()),
+    do: check({:web_approval, user_id}, @web_approval_limit, @web_approval_window_ms, now_ms)
+
+  @doc "Record a failed web-approval code attempt against the user's budget."
+  @spec record_web_approval_failure(String.t(), integer()) :: non_neg_integer()
+  def record_web_approval_failure(user_id, now_ms \\ now()),
+    do: record({:web_approval, user_id}, @web_approval_window_ms, now_ms)
+
+  @doc "Clear the web-approval bucket (on a correct code)."
+  @spec reset_web_approval(String.t()) :: :ok
+  def reset_web_approval(user_id), do: delete({:web_approval, user_id})
+
   # --- TOTP (per user) ---------------------------------------------------------
 
   @doc """
@@ -151,6 +230,32 @@ defmodule Termelix.RateLimiter do
   @doc "Clear the re-confirmation bucket (on success)."
   @spec reset_reauth(String.t()) :: :ok
   def reset_reauth(user_id), do: delete({:reauth, user_id})
+
+  @doc """
+  A budget for the TOTP CODE checked on an ALREADY-authenticated session — `totp/enable` and
+  `totp/disable`'s code argument, as opposed to `check_reauth/2` above, which is `disable`'s
+  *password* argument.
+
+  Deliberately its own bucket family rather than `{:totp, user_id}`: that one gates *logging
+  in* (`verify_login/3`), so five fumbled codes on an authenticated disable/enable action
+  would otherwise lock the real owner out of the login second factor for something they did
+  while already signed in. Same window/limit shape as `{:totp, user_id}` — the budget itself
+  doesn't need to differ, only its isolation from login does.
+  """
+  @spec check_reauth_totp(String.t(), integer()) :: :ok | {:error, pos_integer()}
+  def check_reauth_totp(user_id, now_ms \\ now()),
+    do: check({:reauth_totp, user_id}, @totp_limit, @totp_window_ms, now_ms)
+
+  @doc "Record a failed authenticated TOTP code attempt; returns the attempts remaining."
+  @spec record_reauth_totp_failure(String.t(), integer()) :: non_neg_integer()
+  def record_reauth_totp_failure(user_id, now_ms \\ now()) do
+    count = record({:reauth_totp, user_id}, @totp_window_ms, now_ms)
+    max(@totp_limit - count, 0)
+  end
+
+  @doc "Clear the authenticated-TOTP-code bucket (on a correct code)."
+  @spec reset_reauth_totp(String.t()) :: :ok
+  def reset_reauth_totp(user_id), do: delete({:reauth_totp, user_id})
 
   # --- TOTP anti-replay marker ---------------------------------------------------
 
@@ -228,6 +333,28 @@ defmodule Termelix.RateLimiter do
   def record_register_attempt(ip, now_ms \\ now()),
     do: record({:register, ip}, @register_window_ms, now_ms)
 
+  # --- OIDC/SSO authorize + callback (per IP) ----------------------------------
+
+  @doc """
+  `:ok` while this IP is under the OIDC budget, `{:error, retry_after_seconds}` once 20
+  attempts landed inside the 10-minute window.
+
+  A DELIBERATELY SEPARATE bucket family from `{:login, ...}`: `/users/oidc/authorize` and
+  `/users/oidc/callback` are unauthenticated by nature (that's the point of SSO), and unlike
+  password login there is no per-account username to key on, only the IP. Each `authorize`
+  mints a state row and each `callback` (success or a failed code exchange) drives a real
+  outbound HTTP call to the IdP's token endpoint, so this is the only thing standing between
+  an unauthenticated caller and an unbounded flood of both.
+  """
+  @spec check_oidc(String.t(), integer()) :: :ok | {:error, pos_integer()}
+  def check_oidc(ip, now_ms \\ now()),
+    do: check({:oidc, ip}, @oidc_limit, @oidc_window_ms, now_ms)
+
+  @doc "Record one OIDC authorize/callback attempt against the IP's budget."
+  @spec record_oidc_attempt(String.t(), integer()) :: non_neg_integer()
+  def record_oidc_attempt(ip, now_ms \\ now()),
+    do: record({:oidc, ip}, @oidc_window_ms, now_ms)
+
   # --- expiry sweep --------------------------------------------------------------
 
   @doc """
@@ -242,10 +369,15 @@ defmodule Termelix.RateLimiter do
     ensure_table()
 
     sweep_bucket({:orchestrate, :_, :_}, @orchestrate_window_ms, now_ms) +
+      sweep_bucket({:hook, :_}, @hook_window_ms, now_ms) +
+      sweep_bucket({:ticket_redeem, :_}, @ticket_redeem_window_ms, now_ms) +
+      sweep_bucket({:web_approval, :_}, @web_approval_window_ms, now_ms) +
       sweep_bucket({:login, :_, :_}, @login_window_ms, now_ms) +
       sweep_bucket({:totp, :_}, @totp_window_ms, now_ms) +
       sweep_bucket({:reauth, :_}, @totp_window_ms, now_ms) +
-      sweep_bucket({:register, :_}, @register_window_ms, now_ms)
+      sweep_bucket({:reauth_totp, :_}, @totp_window_ms, now_ms) +
+      sweep_bucket({:register, :_}, @register_window_ms, now_ms) +
+      sweep_bucket({:oidc, :_}, @oidc_window_ms, now_ms)
   end
 
   # A bucket row is `{key, count, window_start_ms}`; delete it once the window has

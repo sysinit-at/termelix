@@ -102,6 +102,11 @@ defmodule TermelixWeb.LdapControllerTest do
   end
 
   test "429 with the login contract shape after 10 failed attempts", %{conn: conn} do
+    # Isolate the RateLimiter layer: the DB-backed `LoginProtection` layer (default on) would
+    # otherwise block this IP at its own lower per-IP threshold before the 10th RateLimiter
+    # failure. `LoginProtection` has its own dedicated coverage.
+    Termelix.Settings.put_value("lp_enabled", "false")
+
     pid = put_provider(base_config())
     put_fake(base_fake())
 
@@ -138,6 +143,10 @@ defmodule TermelixWeb.LdapControllerTest do
   end
 
   test "a successful login resets the failure budget", %{conn: conn} do
+    # Same isolation as above: this exercises the RateLimiter's per-(IP, username) budget, which
+    # the DB-backed layer's lower per-IP threshold would otherwise pre-empt.
+    Termelix.Settings.put_value("lp_enabled", "false")
+
     pid = put_provider(base_config())
     put_fake(base_fake())
 
@@ -173,6 +182,97 @@ defmodule TermelixWeb.LdapControllerTest do
                password: "nope"
              })
              |> json_response(429)
+  end
+
+  describe "session lifetime" do
+    test "without rememberMe the cookie lives for the session timeout", %{conn: conn} do
+      pid = put_provider(base_config())
+      put_fake(base_fake())
+
+      conn =
+        post_json(conn, "/users/ldap/login", %{
+          providerId: pid,
+          username: "alice",
+          password: "s3cret"
+        })
+
+      assert json_response(conn, 200)["success"] == true
+      assert conn.resp_cookies["jwt"][:max_age] == 24 * 3600
+    end
+
+    test "with rememberMe the cookie lives for 30 days", %{conn: conn} do
+      pid = put_provider(base_config())
+      put_fake(base_fake())
+
+      conn =
+        post_json(conn, "/users/ldap/login", %{
+          providerId: pid,
+          username: "alice",
+          password: "s3cret",
+          rememberMe: true
+        })
+
+      assert json_response(conn, 200)["success"] == true
+      assert conn.resp_cookies["jwt"][:max_age] == 30 * 86_400
+    end
+  end
+
+  test "rememberMe is ignored while remember_me_enabled is off", %{conn: conn} do
+    Termelix.Settings.put_value("remember_me_enabled", "false")
+    pid = put_provider(base_config())
+    put_fake(base_fake())
+
+    conn =
+      post_json(conn, "/users/ldap/login", %{
+        providerId: pid,
+        username: "alice",
+        password: "s3cret",
+        rememberMe: true
+      })
+
+    assert json_response(conn, 200)["success"] == true
+    assert conn.resp_cookies["jwt"][:max_age] == 24 * 3600
+  end
+
+  describe "totp_required" do
+    test "an LDAP login without TOTP gets an enrol-only token, then enrols without a password",
+         %{conn: conn} do
+      Termelix.Settings.put_value("totp_required", "true")
+      pid = put_provider(base_config())
+      put_fake(base_fake())
+
+      conn =
+        post_json(conn, "/users/ldap/login", %{
+          providerId: pid,
+          username: "alice",
+          password: "s3cret"
+        })
+
+      body = json_response(conn, 200)
+      assert body["requires_totp_setup"] == true
+      refute Map.has_key?(conn.resp_cookies, "jwt")
+
+      %{"secret" => secret} =
+        build_conn()
+        |> post_json("/users/totp/enrol/setup", %{temp_token: body["temp_token"]})
+        |> json_response(200)
+
+      code =
+        secret
+        |> String.upcase()
+        |> Base.decode32!(padding: false)
+        |> NimbleTOTP.verification_code()
+
+      # The directory owns the password, so the step-up is exempt as in `Totp.enable/4`.
+      enabled =
+        post_json(build_conn(), "/users/totp/enrol/enable", %{
+          temp_token: body["temp_token"],
+          totp_code: code
+        })
+
+      assert json_response(enabled, 200)["totp_enabled"] == true
+      assert %{"jwt" => %{value: _}} = enabled.resp_cookies
+    end
   end
 
   # --- helpers ---------------------------------------------------------------

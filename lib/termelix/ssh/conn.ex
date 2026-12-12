@@ -166,7 +166,7 @@ defmodule Termelix.SSH.Conn do
       spawn_link(fn ->
         result =
           :ssh.connect(
-            String.to_charlist(opts.host),
+            ConnectOpts.dial_host(opts.host),
             opts.port,
             ConnectOpts.build(opts),
             @connect_timeout
@@ -288,34 +288,11 @@ defmodule Termelix.SSH.Conn do
 
   def terminate(_reason, _state), do: :ok
 
-  # `:ssh.close/1` is a `gen_statem` call with an `:infinity` timeout (ssh.erl:422 →
-  # ssh_connection_handler.erl:149-155) that writes a disconnect message to the socket first.
-  # On a half-open connection — precisely the case `invalidate/3` stops us for — that write
-  # can block, and a `terminate/2` that never returns holds the Registry name: every later
-  # checkout would queue on a Conn that is already dying, which is worse than the leak we are
-  # avoiding. Close from a detached process and wait a bounded slice of the 5 s shutdown
-  # budget for it; if the polite close never lands, `ConnectOpts`' `idle_time` reaps the
+  # See `Termelix.SSH.Close` for why this is detached and bounded rather than a direct
+  # `:ssh.close/1` call — precisely the half-open case `invalidate/3` stops us for. If the
+  # polite close never lands within `@close_timeout`, `ConnectOpts`' `idle_time` reaps the
   # orphaned connection.
-  defp close(conn) do
-    closer =
-      spawn(fn ->
-        try do
-          :ssh.close(conn)
-        catch
-          _, _ -> :ok
-        end
-      end)
-
-    ref = Process.monitor(closer)
-
-    receive do
-      {:DOWN, ^ref, :process, ^closer, _reason} -> :ok
-    after
-      @close_timeout ->
-        Process.demonitor(ref, [:flush])
-        :ok
-    end
-  end
+  defp close(conn), do: Termelix.SSH.Close.bounded(conn, @close_timeout)
 
   # --- failure cool-down ---------------------------------------------------------
 

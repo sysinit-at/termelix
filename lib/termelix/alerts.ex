@@ -81,11 +81,28 @@ defmodule Termelix.Alerts do
 
   # --- alert rules ------------------------------------------------------------
 
-  @doc "A user's alert rules (oldest id first), each with its linked channel ids."
+  @doc """
+  A user's alert rules (oldest id first), each with its linked channel ids.
+
+  Two queries regardless of rule count — the rules, then every linked channel id for this
+  user's rules in one pass, grouped in memory — rather than one `channel_ids_for_rule/1`
+  query per rule.
+  """
   @spec list_alert_rules(String.t()) :: [{AlertRule.t(), [integer()]}]
   def list_alert_rules(user_id) do
-    Repo.all(from r in AlertRule, where: r.userId == ^user_id, order_by: [asc: r.id])
-    |> Enum.map(fn rule -> {rule, channel_ids_for_rule(rule.id)} end)
+    rules = Repo.all(from r in AlertRule, where: r.userId == ^user_id, order_by: [asc: r.id])
+
+    channel_ids_by_rule =
+      Repo.all(
+        from rc in AlertRuleChannel,
+          join: r in AlertRule,
+          on: r.id == rc.ruleId,
+          where: r.userId == ^user_id,
+          select: {rc.ruleId, rc.channelId}
+      )
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    Enum.map(rules, fn rule -> {rule, Map.get(channel_ids_by_rule, rule.id, [])} end)
   end
 
   @doc "A single rule owned by the user, or nil."
@@ -150,6 +167,10 @@ defmodule Termelix.Alerts do
 
         {:ok, updated} = rule |> Ecto.Changeset.change(set) |> Repo.update()
 
+        if was_active_status_rule?(rule) and not was_active_status_rule?(updated) do
+          release_durable_interest_if_unneeded(user_id)
+        end
+
         channels =
           case Map.fetch(changes, :channels) do
             {:ok, channel_ids} -> replace_rule_channels(id, user_id, channel_ids)
@@ -160,11 +181,24 @@ defmodule Termelix.Alerts do
     end
   end
 
-  @doc "Delete an owned rule (its channel links + firings cascade via FK). Returns a boolean."
+  @doc """
+  Delete an owned rule (its channel links + firings cascade via FK). Returns a boolean.
+
+  When the deleted rule was this user's last enabled status rule, its durable reachability
+  claim is released synchronously — see `release_durable_interest_if_unneeded/1`.
+  """
   @spec delete_alert_rule(integer(), String.t()) :: boolean()
   def delete_alert_rule(id, user_id) do
-    {count, _} =
-      Repo.delete_all(from r in AlertRule, where: r.id == ^id and r.userId == ^user_id)
+    {count, deleted_triggers} =
+      Repo.delete_all(
+        from r in AlertRule,
+          where: r.id == ^id and r.userId == ^user_id,
+          select: r.triggerType
+      )
+
+    if count > 0 and Enum.any?(deleted_triggers, &(&1 in status_triggers())) do
+      release_durable_interest_if_unneeded(user_id)
+    end
 
     count > 0
   end
@@ -175,27 +209,37 @@ defmodule Termelix.Alerts do
     Repo.all(from rc in AlertRuleChannel, where: rc.ruleId == ^rule_id, select: rc.channelId)
   end
 
+  # The controller already caps and type-checks `channels` before this is reached; this cap
+  # is the defense-in-depth backstop for any other caller (e.g. a future internal one) that
+  # skips the controller — without it, a single unbounded id list turned into one
+  # `Repo.get_by` per id, cheap enough to starve the 5-connection pool for everyone.
+  @max_channels 50
+
   # Replace a rule's channel links with `channel_ids`, keeping only ids the user owns. Returns
-  # the linked ids (Node's `replaceRuleChannels`).
+  # the linked ids, in the caller's order (Node's `replaceRuleChannels`). Ownership is resolved
+  # in ONE query over all the ids rather than one `Repo.get_by` per id.
   defp replace_rule_channels(rule_id, user_id, channel_ids) do
+    ids = channel_ids |> List.wrap() |> Enum.take(@max_channels) |> Enum.uniq()
+
+    owned_ids =
+      Repo.all(
+        from c in NotificationChannel,
+          where: c.id in ^ids and c.userId == ^user_id,
+          select: c.id
+      )
+      |> MapSet.new()
+
+    linked = Enum.filter(ids, &MapSet.member?(owned_ids, &1))
+
     Repo.delete_all(from rc in AlertRuleChannel, where: rc.ruleId == ^rule_id)
 
-    Enum.flat_map(channel_ids || [], fn channel_id ->
-      case find_notification_channel_for_user(channel_id, user_id) do
-        nil ->
-          []
-
-        _channel ->
-          Repo.insert!(
-            Ecto.Changeset.change(%AlertRuleChannel{}, %{
-              ruleId: rule_id,
-              channelId: channel_id
-            })
-          )
-
-          [channel_id]
-      end
+    Enum.each(linked, fn channel_id ->
+      Repo.insert!(
+        Ecto.Changeset.change(%AlertRuleChannel{}, %{ruleId: rule_id, channelId: channel_id})
+      )
     end)
+
+    linked
   end
 
   # --- alert firings ----------------------------------------------------------
@@ -289,13 +333,75 @@ defmodule Termelix.Alerts do
 
   # --- engine read paths ------------------------------------------------------
 
-  @doc "Enabled rules that apply to a host (host-specific or global `host_id IS NULL`)."
+  @doc """
+  Enabled rules that apply to a host (host-specific, or the owner's global `host_id IS NULL`).
+
+  Scoped to the HOST'S OWNER, via the join. A rule with no `hostId` means "all of my hosts",
+  and the missing owner condition made it mean "all hosts on this installation": one user's
+  global rule matched every other user's hosts, so a stranger's host NAME was written into
+  their firing row and pushed to their notification channels. It went unnoticed because the
+  engine had no caller at all when the query was written — `Termelix.Alerts.StatusEvaluator`
+  is what turned a latent query bug into a live cross-user disclosure.
+  """
   @spec list_enabled_rules_for_host(integer()) :: [AlertRule.t()]
   def list_enabled_rules_for_host(host_id) do
     Repo.all(
       from r in AlertRule,
-        where: r.enabled == true and (r.hostId == ^host_id or is_nil(r.hostId))
+        join: h in Host,
+        on: h.id == ^host_id,
+        where:
+          r.enabled == true and r.userId == h.userId and
+            (r.hostId == ^host_id or is_nil(r.hostId))
     )
+  end
+
+  @doc """
+  Every user with at least one enabled `host_offline` / `host_online` rule.
+
+  A saved rule is durable interest in a host being observed: it is a standing request to be
+  told when that host goes down, and the whole point is that it holds when nobody is looking.
+  `Termelix.Alerts.StatusEvaluator` turns this list into durable reachability probers, which
+  is what makes such a rule mean anything at all.
+  """
+  @spec list_status_rule_user_ids() :: [String.t()]
+  def list_status_rule_user_ids do
+    Repo.all(
+      from r in AlertRule,
+        where: r.enabled == true and r.triggerType in ^status_triggers(),
+        distinct: true,
+        select: r.userId
+    )
+  end
+
+  @doc "The trigger types driven by reachability transitions rather than a metrics tick."
+  @spec status_triggers() :: [String.t()]
+  def status_triggers, do: ["host_offline", "host_online"]
+
+  # Whether `rule` currently counts toward its owner's durable reachability claim.
+  defp was_active_status_rule?(rule), do: rule.enabled and rule.triggerType in status_triggers()
+
+  # Called the moment a status rule is deleted or disabled — the rule that stopped counting is
+  # already gone from the DB by the time this runs, so a plain re-check of
+  # `list_status_rule_user_ids/1` scoped to this user answers "does anything else of theirs
+  # still need the prober?" correctly. If not, release now rather than waiting for
+  # `Termelix.Alerts.StatusEvaluator`'s next rescan (up to 60s in production) — the evaluator's
+  # diff-on-rescan remains the backstop for cases this can't see (e.g. a host deleted out from
+  # under a rule via FK cascade).
+  #
+  # This runs on the CALLER's process and DB connection (no message to another process, no
+  # query against a connection this process doesn't own), so it is safe under the test
+  # sandbox's per-test connection ownership exactly like every other query in this module.
+  # `Reachability.release_durable/1` itself does not touch the database at all.
+  defp release_durable_interest_if_unneeded(user_id) do
+    still_needed? =
+      Repo.exists?(
+        from r in AlertRule,
+          where:
+            r.userId == ^user_id and r.enabled == true and r.triggerType in ^status_triggers()
+      )
+
+    unless still_needed?, do: Termelix.Metrics.Reachability.release_durable(user_id)
+    :ok
   end
 
   @doc "A rule by id (any owner), or nil."

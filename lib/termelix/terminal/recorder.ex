@@ -32,6 +32,8 @@ defmodule Termelix.Terminal.Recorder do
   """
   use GenServer, restart: :temporary
 
+  @behaviour Termelix.Terminal.RecorderApi
+
   require Logger
 
   alias Termelix.Crypto.StreamEnvelope
@@ -66,6 +68,7 @@ defmodule Termelix.Terminal.Recorder do
   Start recording. `key` is the caller's key material — the envelope derives a per-stream
   content key from it, so the same DEK across many recordings never reuses one.
   """
+  @impl Termelix.Terminal.RecorderApi
   @spec start_link(opts()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -76,6 +79,7 @@ defmodule Termelix.Terminal.Recorder do
   `@max_queue_len` — the loss is counted in telemetry, and the transcript simply has a
   gap, which an asciicast player renders as a time jump.
   """
+  @impl Termelix.Terminal.RecorderApi
   @spec record(pid(), binary()) :: :ok | :dropped
   def record(recorder, data) when is_binary(data) do
     case Process.info(recorder, :message_queue_len) do
@@ -99,6 +103,7 @@ defmodule Termelix.Terminal.Recorder do
   end
 
   @doc "Note a resize, which asciicast carries as its own event type."
+  @impl Termelix.Terminal.RecorderApi
   @spec resize(pid(), pos_integer(), pos_integer()) :: :ok
   def resize(recorder, cols, rows), do: GenServer.cast(recorder, {:resize, cols, rows})
 
@@ -108,6 +113,7 @@ defmodule Termelix.Terminal.Recorder do
   Bounded — a recorder wedged on a slow disk must not hold up the session's shutdown, and the
   file's own trailer is what says whether it was closed cleanly.
   """
+  @impl Termelix.Terminal.RecorderApi
   @spec stop(pid()) :: :ok
   def stop(recorder) do
     GenServer.call(recorder, :finish, 5_000)
@@ -118,6 +124,7 @@ defmodule Termelix.Terminal.Recorder do
   end
 
   @doc "Where a user's recordings live."
+  @impl Termelix.Terminal.RecorderApi
   @spec directory(String.t(), String.t()) :: String.t()
   def directory(dir, user_id), do: Path.join([dir, "recordings", user_id])
 
@@ -155,7 +162,13 @@ defmodule Termelix.Terminal.Recorder do
          recording_id: recording && recording.id,
          events: 0,
          bytes: 0,
-         timer: schedule_flush()
+         timer: schedule_flush(),
+         # A multi-byte glyph split across two SSH reads lands in two separate `record/2`
+         # casts; carried here (the same shape `TermelixWeb.TerminalSocket` uses for the
+         # live stream — see `utf8_tail` there) so it is completed by the next chunk rather
+         # than crashing `Jason.encode!/1` on invalid UTF-8. Only the "o" (remote output)
+         # event type uses it; resize events are app-generated ASCII.
+         utf8_tail: <<>>
        }}
     else
       {:error, reason} ->
@@ -196,7 +209,23 @@ defmodule Termelix.Terminal.Recorder do
 
   # --- writing ----------------------------------------------------------------
 
-  defp append(state, type, data) do
+  # Remote output only: a byte stream with no framing of its own, so a multi-byte glyph can
+  # (and, split across two SSH reads, routinely does) straddle two `record/2` casts. Sanitize
+  # against the held tail from last time and keep whatever is incomplete for next time — the
+  # same shape `TermelixWeb.TerminalSocket.handle_info/2` uses for the live stream — rather
+  # than handing `Jason.encode!/1` (via `write_events/3` → `chunk/1`) a piece it will raise on.
+  defp append(state, "o", data) do
+    {sendable, tail} = Termelix.Utf8.sanitize(state.utf8_tail <> data)
+    %{state | utf8_tail: tail} |> write_events("o", sendable)
+  end
+
+  # Resize events are app-generated ("80x24"), always valid ASCII, and carry no relationship
+  # to the output stream's UTF-8 boundaries — they skip the tail dance entirely.
+  defp append(state, type, data), do: write_events(state, type, data)
+
+  defp write_events(state, _type, ""), do: state
+
+  defp write_events(state, type, data) do
     now = (System.monotonic_time(:microsecond) - state.origin) / 1_000_000
 
     {writer, events, bytes} =
@@ -215,8 +244,28 @@ defmodule Termelix.Terminal.Recorder do
   defp chunk(data) when byte_size(data) <= @max_event_bytes, do: [data]
 
   defp chunk(data) do
-    <<piece::binary-size(@max_event_bytes), rest::binary>> = data
+    # `data` reaching here from the "o" path is already valid UTF-8 (post-`sanitize/1`), but a
+    # plain byte-count cut can still land inside one of its multi-byte codepoints — this walks
+    # the cut back to the nearest codepoint boundary so `Jason.encode!/1` never sees a
+    # half-a-glyph piece. Harmless no-op for "r" pieces, which never reach this branch (always
+    # well under `@max_event_bytes`).
+    split_at = utf8_safe_split_at(data, @max_event_bytes)
+    <<piece::binary-size(^split_at), rest::binary>> = data
     [piece | chunk(rest)]
+  end
+
+  # Backs `limit` off while the byte there is a UTF-8 continuation byte (`0b10xxxxxx`), so the
+  # cut never falls inside a sequence. Bounded to 3 steps — the longest UTF-8 sequence is 4
+  # bytes — so even data that turns out not to be valid UTF-8 after all cannot spin this.
+  defp utf8_safe_split_at(data, limit), do: utf8_safe_split_at(data, limit, limit - 3)
+
+  defp utf8_safe_split_at(_data, limit, floor) when limit <= floor, do: limit
+
+  defp utf8_safe_split_at(data, limit, floor) do
+    case :binary.at(data, limit) do
+      byte when byte >= 0x80 and byte < 0xC0 -> utf8_safe_split_at(data, limit - 1, floor)
+      _ -> limit
+    end
   end
 
   defp write_line(file, writer, term) do
@@ -228,6 +277,8 @@ defmodule Termelix.Terminal.Recorder do
   defp close(%{file: file} = state) do
     if state[:timer], do: Process.cancel_timer(state.timer)
 
+    state = flush_utf8_tail(state)
+
     _ = IO.binwrite(file, StreamEnvelope.finish(state.writer))
     _ = :file.sync(file)
     _ = File.close(file)
@@ -235,6 +286,18 @@ defmodule Termelix.Terminal.Recorder do
     finish_row(state)
     Map.delete(state, :file)
   end
+
+  # A held tail here means the recording ends mid-codepoint — the SSH stream (or the session
+  # itself) stopped before the rest of the glyph arrived. Writing the one replacement
+  # character it represents keeps the transcript complete rather than silently dropping
+  # those last 1-3 bytes.
+  defp flush_utf8_tail(%{utf8_tail: <<>>} = state), do: state
+
+  defp flush_utf8_tail(%{utf8_tail: _tail} = state) do
+    write_events(%{state | utf8_tail: <<>>}, "o", "\u{FFFD}")
+  end
+
+  defp flush_utf8_tail(state), do: state
 
   defp asciicast_header(opts, started_at) do
     %{

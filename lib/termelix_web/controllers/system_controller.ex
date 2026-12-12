@@ -50,7 +50,7 @@ defmodule TermelixWeb.SystemController do
   end
 
   # Kill switch for the outbound GitHub release/update checks (`config :termelix,
-  # :update_check_enabled`) — off until a public repo for this port exists. The disabled
+  # :update_check_enabled`). Release checks are opt-in. The disabled
   # shapes are the same graceful ones an unreachable GitHub already produced, so the SPA
   # needs no special casing.
   defp update_check_enabled?, do: Application.get_env(:termelix, :update_check_enabled, false)
@@ -151,7 +151,7 @@ defmodule TermelixWeb.SystemController do
     name = System.repo_name()
 
     %{
-      title: "#{name} Releases",
+      title: "Termelix Releases",
       description: "Latest releases from #{name} repository",
       link: "https://github.com/#{owner}/#{name}/releases",
       updated: DateTime.utc_now() |> DateTime.truncate(:millisecond) |> DateTime.to_iso8601()

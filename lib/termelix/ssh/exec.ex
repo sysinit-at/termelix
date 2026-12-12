@@ -24,7 +24,6 @@ defmodule Termelix.SSH.Exec do
   too. The command is never in metadata (callers interpolate remote paths and, in the docker
   console, user input into it); host and port are, credentials are not.
   """
-  alias Termelix.SSH.Conn
   alias Termelix.SSH.Pool
 
   # One connect budget for the whole module: the wait a checkout gets for a pooled handshake,
@@ -177,8 +176,8 @@ defmodule Termelix.SSH.Exec do
   # Server-side refusal (`MaxSessions` pressure): the connection is healthy and only this
   # operation needs somewhere else to run — the pre-pool behavior, a dedicated connection.
   defp degrade(conn_opts, command, budget, conn, reason) do
-    if dead_conn?(reason) and evict_half_open?() do
-      evict(conn_opts, conn, reason)
+    if Pool.dead_conn?(reason) and evict_half_open?() do
+      Pool.evict(conn_opts, conn, reason)
 
       case exec_pooled(conn_opts, command, budget) do
         # A second refusal does not earn a third connection: `overall_budget/1` allows two.
@@ -190,18 +189,9 @@ defmodule Termelix.SSH.Exec do
     end
   end
 
-  defp dead_conn?(reason), do: reason in [:timeout, :closed, :conn_down]
-
   # Rollback: `config :termelix, ssh_exec_evict_half_open: false` puts every channel refusal
   # back on the single old path (a dedicated connection, the suspect conn stays pooled).
   defp evict_half_open?, do: Application.get_env(:termelix, :ssh_exec_evict_half_open, true)
-
-  defp evict(conn_opts, conn, class) do
-    case conn_opts |> Pool.key_for() |> Pool.lookup() do
-      nil -> :ok
-      pid -> Conn.invalidate(pid, conn, class)
-    end
-  end
 
   # Degrade to a dedicated connection for this run — the pre-pool behavior for every run.
   defp exec_on_fresh_conn(conn_opts, command, budget) do

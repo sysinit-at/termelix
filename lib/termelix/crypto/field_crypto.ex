@@ -1,6 +1,6 @@
 defmodule Termelix.Crypto.FieldCrypto do
   @moduledoc """
-  Per-field encryption, byte-compatible with the original Termix `field-crypto.ts`.
+  Per-field encryption, byte-compatible with the original Termelix `field-crypto.ts`.
 
   Each secret field is encrypted with AES-256-GCM under a field-specific key
   `HKDF-SHA256(masterKey, salt, "<recordId>:<fieldName>")`, where `salt` is a fresh
@@ -19,7 +19,7 @@ defmodule Termelix.Crypto.FieldCrypto do
   @encrypted_fields %{
     "users" => ~w(passwordHash clientSecret totpSecret totpBackupCodes oidcIdentifier),
     "ssh_data" => ~w(password key keyPassword sudoPassword autostartPassword autostartKey
-         autostartKeyPassword socks5Password),
+         autostartKeyPassword socks5Password socks5ProxyChainSecrets),
     "ssh_credentials" => ~w(password privateKey keyPassword key publicKey),
     "opkssh_tokens" => ~w(sshCert privateKey),
     "termix_identity_ca" => ~w(privateKey),

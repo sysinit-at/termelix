@@ -36,7 +36,11 @@ htmlcov/
 *.ipynb_checkpoints
 
 # === .NET / C# ===
-bin/
+# `**/bin/*`, not `bin/`: git cannot re-include a file inside an excluded directory, and the
+# plain `bin/` rule kept bin/tmx out of every commit until 2026-11-06.
+**/bin/*
+# The tmx CLI: a symlink to priv/agent/tmx, the canonical copy the server embeds and serves.
+!/bin/tmx
 obj/
 *.dll
 *.exe
@@ -194,3 +198,9 @@ termelix-*.tar
 
 # Built React SPA (produced by scripts/build-frontend or vite build)
 /priv/static/spa/
+
+# Ephemeral git worktrees created for parallel agent runs.
+.claude/worktrees/
+
+# docs/notes is tracked documentation (a user-global "notes" ignore would otherwise swallow it)
+!docs/notes/

@@ -101,6 +101,26 @@ defmodule Termelix.SSH.ConnectOpts do
   end
 
   @doc """
+  The host argument for `:ssh.connect/4` and `:gen_tcp.connect/4`.
+
+  A name or an IPv4 literal goes out as a charlist, as it always did. An IPv6 literal, bare or
+  in brackets, goes out as its address tuple: OTP looks a charlist up in the `inet` family
+  only, so `~c"::1"` answers `:nxdomain` before a packet leaves, while the tuple selects
+  `inet6` by itself. A name that has only AAAA records still fails, because that needs a
+  per-host choice of family (upstream Termix 26.12.0 has one, see
+  `docs/notes/BORROWED_CONCEPTS.md`).
+  """
+  @spec dial_host(String.t()) :: charlist() | :inet.ip6_address()
+  def dial_host(host) when is_binary(host) do
+    bare = host |> String.trim() |> String.trim_leading("[") |> String.trim_trailing("]")
+
+    case :inet.parse_address(String.to_charlist(bare)) do
+      {:ok, {_, _, _, _, _, _, _, _} = address} -> address
+      _name_or_ipv4 -> String.to_charlist(host)
+    end
+  end
+
+  @doc """
   Pooled-profile shim for the two call sites that predate profiles and are owned elsewhere:
   `Termelix.SSH.Pool.fresh_conn/1` (`pool.ex:63`) and the `Termelix.SSH.Conn` connector
   (`conn.ex:131`). Both are pooled data-plane connections, so `:pooled` reproduces exactly what

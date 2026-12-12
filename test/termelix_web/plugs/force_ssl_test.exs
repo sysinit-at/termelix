@@ -59,19 +59,19 @@ defmodule TermelixWeb.Plugs.ForceSSLTest do
   end
 
   test "a trusted proxy's https request passes through and gets HSTS" do
-    conn = request({10, 23, 56, 5}, "termelix.example.com", [{"x-forwarded-proto", "https"}])
+    conn = request({10, 10, 10, 5}, "termelix.example.com", [{"x-forwarded-proto", "https"}])
 
     refute conn.halted
     assert get_resp_header(conn, "strict-transport-security") != []
   end
 
-  # The deployment's actual shape: the endpoint binds an IPv6 socket, so the proxy at 10.23.56.5
-  # arrives as ::ffff:10.23.56.5. If that is not collapsed before the trust check, this request is
+  # The deployment's actual shape: the endpoint binds an IPv6 socket, so the proxy at 10.10.10.5
+  # arrives as ::ffff:10.10.10.5. If that is not collapsed before the trust check, this request is
   # redirected to https, the proxy follows it back in, and the site sits in a redirect loop — while
   # the healthcheck below keeps passing, because it uses the excluded `localhost` host.
   test "a trusted proxy arriving IPv4-mapped is not redirected" do
     conn =
-      request({0, 0, 0, 0, 0, 0xFFFF, 0x0A17, 0x3805}, "termelix.example.com", [
+      request({0, 0, 0, 0, 0, 0xFFFF, 0x0A0A, 0x0A05}, "termelix.example.com", [
         {"x-forwarded-proto", "https"}
       ])
 

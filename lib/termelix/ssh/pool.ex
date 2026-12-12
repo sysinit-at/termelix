@@ -12,6 +12,8 @@ defmodule Termelix.SSH.Pool do
   that one operation instead of failing.
   """
 
+  require Logger
+
   alias Termelix.SSH.{Conn, ConnectOpts}
 
   @registry Termelix.SSH.ConnRegistry
@@ -20,6 +22,9 @@ defmodule Termelix.SSH.Pool do
   # Bounded wait for a Conn still mid-handshake (the connect itself is capped at
   # @connect_timeout, and every queued waiter is answered the moment it completes).
   @ready_timeout 20_000
+  # Margin above Termelix.SSH.Close.default_timeout/0 (the worst case a single Conn's
+  # terminate/2 spends closing a half-open connection) plus room for supervisor overhead.
+  @terminate_timeout 3_000
 
   @type conn_opts :: ConnectOpts.conn_opts()
 
@@ -58,7 +63,7 @@ defmodule Termelix.SSH.Pool do
   @spec fresh_conn(conn_opts()) :: {:ok, pid()} | {:error, term()}
   def fresh_conn(conn_opts) do
     :ssh.connect(
-      String.to_charlist(conn_opts.host),
+      ConnectOpts.dial_host(conn_opts.host),
       conn_opts.port,
       ConnectOpts.build(conn_opts),
       @connect_timeout
@@ -99,6 +104,13 @@ defmodule Termelix.SSH.Pool do
   reuse — 60s past its last checkout, and indefinitely while a channel is open (a streamed
   download, a slow exec) — so without this a revoked user's connection to their host outlived
   the revocation by exactly as long as it stayed busy.
+
+  `DynamicSupervisor.terminate_child/2` waits for the child to actually stop, and each
+  `Conn` can spend up to `Termelix.SSH.Close.default_timeout/0` in its own `terminate/2`
+  closing a half-open connection. Revocation calls this synchronously (`Revocation.revoke/1`,
+  itself called twice from a delete-user request), so terminating one user's connections
+  sequentially costs one close bound per connection; concurrently it costs one close bound,
+  total, regardless of how many the user has open.
   """
   @spec close_user_conns(String.t()) :: non_neg_integer()
   def close_user_conns(user_id) do
@@ -107,8 +119,22 @@ defmodule Termelix.SSH.Pool do
         {{:_, :"$1", :"$2"}, [{:==, {:map_get, :owner_id, :"$2"}, user_id}], [:"$1"]}
       ])
 
-    Enum.each(pids, &DynamicSupervisor.terminate_child(@supervisor, &1))
-    length(pids)
+    case pids do
+      [] ->
+        0
+
+      _ ->
+        pids
+        |> Task.async_stream(
+          &DynamicSupervisor.terminate_child(@supervisor, &1),
+          max_concurrency: length(pids),
+          timeout: @terminate_timeout,
+          on_timeout: :kill_task
+        )
+        |> Stream.run()
+
+        length(pids)
+    end
   end
 
   @doc "The pid of the pooled `Termelix.SSH.Conn` registered under `key`, if one is running."
@@ -117,6 +143,31 @@ defmodule Termelix.SSH.Pool do
     case Registry.lookup(@registry, key) do
       [{pid, _}] -> pid
       [] -> nil
+    end
+  end
+
+  @doc """
+  Whether `reason` — a checked-out connection's channel-open failure — means the connection
+  itself is half-open or dead, as opposed to healthy but refusing one more channel (server
+  `MaxSessions` pressure). Shared by every caller that degrades off a pooled connection
+  (`Termelix.SSH.Exec`, `Termelix.SSH.Sftp`) so the classification can't drift between them.
+  """
+  @spec dead_conn?(term()) :: boolean()
+  def dead_conn?(reason), do: reason in [:timeout, :closed, :conn_down]
+
+  @doc """
+  Evict `conn` from the pool under `conn_opts` after a channel-open failure classified by
+  `dead_conn?/1` — a half-open connection (peer rebooted, NAT dropped the flow) that nothing
+  else notices, since the data plane sets no keepalive. Without this, every later operation
+  on that key keeps checking the same dead conn out and pays the full channel-open timeout
+  before falling back to a fresh connection. `class` becomes telemetry metadata (see
+  `Conn.invalidate/3`). A no-op when the pool has already moved on from this key or Conn.
+  """
+  @spec evict(conn_opts(), pid(), atom()) :: :ok
+  def evict(conn_opts, conn, class) when is_atom(class) do
+    case conn_opts |> key_for() |> lookup() do
+      nil -> :ok
+      pid -> Conn.invalidate(pid, conn, class)
     end
   end
 
@@ -173,10 +224,34 @@ defmodule Termelix.SSH.Pool do
       # `Exec` inside a supervised task (a crash report per probe). Degrade to a typed error
       # instead: every caller of `checkout/2` already handles `{:error, reason}`.
       {:error, :max_children} ->
+        report_exhausted(conn_opts)
         {:error, :pool_exhausted}
 
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # The typed error stopped the crash but left the condition invisible: `:pool_exhausted`
+  # travelled up inside the same `{:connect_failed, _}` envelope a rejected password uses, so an
+  # operator whose node was at its bound read "SSH connection failed" and went looking at sshd.
+  # The event says which resource ran out; the log line says which request paid for it.
+  #
+  # Ids and the target only — `conn_opts` carries the password, the private key and its
+  # passphrase, and this metadata is copied to every attached handler and into log lines.
+  # `limit` is nil deliberately: `max_children` is configured on the supervisor in
+  # application.ex and is not readable from here, and a hardcoded copy would drift silently.
+  defp report_exhausted(conn_opts) do
+    :telemetry.execute([:termelix, :overload], %{count: 1}, %{
+      resource: :ssh_conn,
+      scope: :node,
+      limit: nil,
+      user_id: conn_opts[:owner_id]
+    })
+
+    Logger.warning(
+      "overload: SSH connection pool is full, refusing a checkout for " <>
+        "#{conn_opts.username}@#{conn_opts.host}:#{conn_opts.port}"
+    )
   end
 end

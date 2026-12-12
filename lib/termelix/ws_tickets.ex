@@ -30,31 +30,49 @@ defmodule Termelix.WsTickets do
   @spec ensure_table() :: :ok
   def ensure_table do
     try do
-      :ets.new(@table, [:named_table, :public, :set, {:write_concurrency, true}])
+      :ets.new(
+        @table,
+        [:named_table, :public, :set, {:write_concurrency, true}] ++
+          Termelix.EtsOwner.heir_opt()
+      )
+
       :ok
     rescue
       ArgumentError -> :ok
     end
   end
 
-  @doc "Mint a fresh single-use ticket for `user_id` under `scope` (e.g. `\"ssh\"`)."
-  @spec mint(String.t(), String.t()) :: String.t()
-  def mint(user_id, scope) do
+  @doc """
+  Mint a fresh single-use ticket for `user_id` under `scope` (e.g. `"ssh"`).
+
+  `session_id`, when given, is the auth session (`sessions` row id) that authorized the mint —
+  carried through so `consume/2` can hand it back to the caller, which needs it to scope a
+  single-session revocation (`Termelix.Revocation.revoke_session/2`) to the connections that
+  session itself opened.
+  """
+  @spec mint(String.t(), String.t(), String.t() | nil) :: String.t()
+  def mint(user_id, scope, session_id \\ nil) do
     jti = :crypto.strong_rand_bytes(16) |> Base.url_encode64(padding: false)
-    Phoenix.Token.sign(TermelixWeb.Endpoint, salt(scope), %{uid: user_id, jti: jti})
+
+    Phoenix.Token.sign(TermelixWeb.Endpoint, salt(scope), %{
+      uid: user_id,
+      jti: jti,
+      sid: session_id
+    })
   end
 
   @doc """
-  Verify `ticket` under `scope`'s salt (30s TTL) and consume its jti. Returns `{:ok, user_id}`
-  exactly once per ticket — every later call with the same ticket, and any call with an
-  invalid, expired, or wrong-salt ticket, returns `:error`.
+  Verify `ticket` under `scope`'s salt (30s TTL) and consume its jti. Returns
+  `{:ok, user_id, session_id}` exactly once per ticket (`session_id` is whatever `mint/3` was
+  given, `nil` for a ticket minted without one) — every later call with the same ticket, and
+  any call with an invalid, expired, or wrong-salt ticket, returns `:error`.
   """
-  @spec consume(String.t(), String.t()) :: {:ok, String.t()} | :error
+  @spec consume(String.t(), String.t()) :: {:ok, String.t(), String.t() | nil} | :error
   def consume(scope, ticket) when is_binary(ticket) do
-    with {:ok, %{uid: user_id, jti: jti}} <-
+    with {:ok, %{uid: user_id, jti: jti} = payload} <-
            Phoenix.Token.verify(TermelixWeb.Endpoint, salt(scope), ticket, max_age: @max_age_s),
          true <- consume_jti(jti) do
-      {:ok, user_id}
+      {:ok, user_id, Map.get(payload, :sid)}
     else
       _ -> :error
     end

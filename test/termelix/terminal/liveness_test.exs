@@ -13,7 +13,7 @@ defmodule Termelix.Terminal.LivenessTest do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Termelix.{Accounts, Hosts}
+  alias Termelix.{Accounts, Credentials, Hosts}
   alias Termelix.Crypto.FieldCrypto
   alias Termelix.Terminal.SessionManager
   alias TermelixWeb.TerminalSocket
@@ -100,6 +100,118 @@ defmodule Termelix.Terminal.LivenessTest do
     test "another user's host is :not_found, not :locked", %{host: host} do
       {:ok, other, _} = Accounts.register_user("other-#{unique()}", "password-123-abc")
       assert Hosts.fetch_for_connect(host.id, other.id) == {:error, :not_found}
+    end
+  end
+
+  describe "a linked credential is resolved at connect time" do
+    test "a host with no secrets of its own connects with the linked credential's auth", %{
+      user: user,
+      host: host
+    } do
+      {:ok, cred} =
+        Credentials.create_credential(user.id, %{
+          name: "deploy-key",
+          authType: "key",
+          username: "deploy",
+          key: "PRIVATE-KEY-MATERIAL",
+          keyPassword: "kp-secret"
+        })
+
+      :ok = Credentials.apply_to_host(user.id, cred, host.id)
+
+      # apply_to_host/3 nulls the host's own secrets, so from_host/2 (which reads only the
+      # host row) would otherwise always derive :none — this is the defect the fix closes.
+      assert {:ok, connectable} = Hosts.fetch_for_connect(host.id, user.id)
+      assert connectable.authType == "key"
+      assert connectable.key == "PRIVATE-KEY-MATERIAL"
+      assert connectable.keyPassword == "kp-secret"
+    end
+
+    test "a credential whose secret survives decryption as ciphertext locks the connect", %{
+      user: user,
+      host: host
+    } do
+      {:ok, cred} =
+        Credentials.create_credential(user.id, %{
+          name: "deploy-key",
+          authType: "password",
+          username: "deploy",
+          password: "cred-secret"
+        })
+
+      :ok = Credentials.apply_to_host(user.id, cred, host.id)
+
+      stored = Termelix.Repo.get(Termelix.Schema.SshCredential, cred.id).password
+      assert FieldCrypto.envelope?(stored)
+
+      tampered =
+        stored
+        |> Jason.decode!()
+        |> Map.put("tag", String.duplicate("00", 16))
+        |> Jason.encode!()
+
+      Termelix.Repo.update_all(
+        from(c in Termelix.Schema.SshCredential, where: c.id == ^cred.id),
+        set: [password: tampered]
+      )
+
+      assert Hosts.fetch_for_connect(host.id, user.id) == {:error, :locked}
+    end
+
+    test "a credentialId that no longer resolves for this user is not an error", %{
+      user: user,
+      host: host
+    } do
+      {:ok, other, _} = Accounts.register_user("other-cred-#{unique()}", "password-123-abc")
+
+      {:ok, foreign_cred} =
+        Credentials.create_credential(other.id, %{
+          name: "not-yours",
+          authType: "key",
+          username: "deploy",
+          key: "PRIVATE-KEY-MATERIAL"
+        })
+
+      # `credential_id` has an ON DELETE SET NULL foreign key (see the initial-schema
+      # migration), so a deleted credential cannot leave a truly dangling id — the more
+      # realistic version of "the linked id no longer resolves for this user" is a
+      # `credentialId` pointing at a credential scoped to someone else, which
+      # `Credentials.fetch_for_connect/2`'s ownership filter also treats as :not_found.
+      {1, _} =
+        Termelix.Repo.update_all(from(h in Termelix.Schema.Host, where: h.id == ^host.id),
+          set: [credentialId: foreign_cred.id, password: nil, key: nil, keyPassword: nil]
+        )
+
+      # The link resolves to nothing for this user; the host's own secrets are blank too, so
+      # the result carries them through as-is rather than raising or refusing the connect.
+      assert {:ok, connectable} = Hosts.fetch_for_connect(host.id, user.id)
+      assert connectable.credentialId == foreign_cred.id
+      refute connectable.password
+      refute connectable.key
+    end
+
+    test "a host that still holds its own secrets is not overridden by a linked credential", %{
+      user: user,
+      host: host
+    } do
+      {:ok, cred} =
+        Credentials.create_credential(user.id, %{
+          name: "deploy-key",
+          authType: "key",
+          username: "deploy",
+          key: "PRIVATE-KEY-MATERIAL"
+        })
+
+      # Link the credential without going through apply_to_host, so the host keeps its own
+      # password — own secrets present must win over the credential.
+      {1, _} =
+        Termelix.Repo.update_all(from(h in Termelix.Schema.Host, where: h.id == ^host.id),
+          set: [credentialId: cred.id]
+        )
+
+      assert {:ok, connectable} = Hosts.fetch_for_connect(host.id, user.id)
+      assert connectable.authType == "password"
+      assert connectable.password == "secret"
     end
   end
 

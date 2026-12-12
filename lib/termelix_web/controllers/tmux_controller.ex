@@ -12,7 +12,9 @@ defmodule TermelixWeb.TmuxController do
   short-lived one-shot SSH exec via `Termelix.Tmux`. Destructive actions (rename / kill*) land
   in the audit log like other host-level mutations; rename/kill also reconcile saved tags.
 
-  There is no dedicated tmux WebSocket — the "live" view is the polled overview.
+  There is no dedicated tmux WebSocket — the "live" view is the polled overview, and the
+  per-host overview is answered from `Termelix.Tmux.Watcher`'s snapshot rather than from an SSH
+  exec of its own (see `cached_overview/2`).
   """
   use Phoenix.Controller, formats: [:json]
 
@@ -20,6 +22,7 @@ defmodule TermelixWeb.TmuxController do
 
   alias Termelix.{Audit, Hosts, RateLimiter, Tmux}
   alias Termelix.Tmux.Orchestrator
+  alias Termelix.Tmux.Watcher
   alias Termelix.Crypto.UserKeyManager
 
   # A tmux pane id as tmux prints it (`%N`).
@@ -31,8 +34,23 @@ defmodule TermelixWeb.TmuxController do
   # characters that would change a target's meaning.
   @target_breaking_re ~r/[:.\n]/
 
+  # What the watcher adds to a pane on top of what `Termelix.Tmux.overview/2` produced. Dropped
+  # again on the way out of this controller — see `overview_body/1`.
+  @watcher_pane_keys [:activity, :activityEvidence]
+
+  # How many watcher intervals a cached snapshot may be behind and still answer a poll.
+  @staleness_factor 2
+
   # GET /tmux_monitor/overview — aggregate across all the user's tmux-enabled hosts.
   # DEK must be unlocked to decrypt host secrets for the fan-out probes.
+  #
+  # Deliberately NOT watcher-backed, unlike the per-host route below. This one runs on page load,
+  # not on a timer, so a watcher here would not replace repeated work — it would add it:
+  # `ensure_started/2` across a forty-host fleet turns one bounded fan-out into forty SSH loops
+  # running for the next two minutes, for a view nobody may have opened. Serving it from cache
+  # without starting anything is the version worth having, and it belongs in `Termelix.Tmux`
+  # beside the fan-out bounds and the per-host row shape rather than as a second copy of them
+  # here.
   def overview_all(conn, _params) do
     user_id = conn.assigns.current_user_id
 
@@ -44,6 +62,12 @@ defmodule TermelixWeb.TmuxController do
   end
 
   # GET /tmux_monitor/:hostId/overview
+  #
+  # The SPA polls this every 10 s per open tab. Answering each poll with its own SSH exec is what
+  # made "one exec per interval per host regardless of viewer count" true only of the SSE stream:
+  # two tabs on one host were still two connections doing identical work, which is precisely the
+  # arrangement `Termelix.Tmux.Watcher` exists to replace. So the poll reads the watcher's
+  # snapshot, and only reaches for SSH when there is nothing fresh enough to read.
   def overview(conn, %{"hostId" => host_id_param}) do
     user_id = conn.assigns.current_user_id
 
@@ -52,36 +76,110 @@ defmodule TermelixWeb.TmuxController do
         conn
 
       {:ok, host} ->
-        case Tmux.overview(host, user_id) do
-          {:ok, result} -> json(conn, result)
-          {:error, reason} -> send_tmux_error(conn, reason)
+        case cached_overview(user_id, host.id) do
+          {:ok, overview} ->
+            json(conn, overview)
+
+          :stale ->
+            case Tmux.overview(host, user_id) do
+              {:ok, result} -> json(conn, result)
+              {:error, reason} -> send_tmux_error(conn, reason)
+            end
         end
     end
   end
 
+  # `{:ok, body}` when the watcher already knows the answer, `:stale` when the caller must go and
+  # ask the host itself.
+  #
+  # `touch/2` is load-bearing, not bookkeeping: the watcher stops itself after two minutes with
+  # no subscriber and no waiter, and a poller is interest — without this a monitor tab left open
+  # with the SSE stream closed would let the loop it depends on expire under it. It is called
+  # explicitly even though `snapshot/2` happens to refresh the same field: depending on a side
+  # effect of a read to keep a process alive is the kind of coupling that survives exactly until
+  # someone tidies the read.
+  #
+  # `snapshot/2` reads the watcher's table once a first observation exists, so a tick stuck in
+  # SSH no longer delays it. Before the first observation it waits for that tick (up to 5 s) and
+  # reports `:miss` on exit, so the worst case is this poll taking the live path.
+  defp cached_overview(user_id, host_id) do
+    Watcher.ensure_started(user_id, host_id)
+    Watcher.touch(user_id, host_id)
+
+    case Watcher.snapshot(user_id, host_id) do
+      # A snapshot older than the bound is not an answer to "what is happening now". The host may
+      # also simply be failing, in which case the watcher is backing off and its last good
+      # observation keeps aging — falling through to a live exec then returns the real error
+      # instead of presenting a five-minute-old screen as current.
+      {:ok, %{age_ms: age_ms} = snapshot} ->
+        if age_ms <= max_snapshot_age_ms(), do: {:ok, overview_body(snapshot)}, else: :stale
+
+      # No watcher yet, or its first tick is still in flight. Either way there is nothing to
+      # serve and the poll that started it must still be answered.
+      :miss ->
+        :stale
+    end
+  end
+
+  # The bound is derived from the watcher's ladder rather than written down here, and the rung
+  # that matters is its SLOWEST healthy one: a quiet host is polled every 30 s, so anything
+  # tighter would miss on most of the SPA's 10 s polls and put the per-request exec straight
+  # back. Two intervals leaves room for one late tick without the answer flipping between cached
+  # and live on alternate polls.
+  #
+  # The argument is a synthetic quiescent state — no failures, nothing changed, no pane awaiting
+  # input — which is exactly the branch that yields the idle interval. Asking the watcher costs a
+  # function call and cannot drift; copying the constant would need keeping in step from here.
+  defp max_snapshot_age_ms do
+    @staleness_factor * Watcher.interval_ms(%{failures: 0, last_change_at: nil, states: %{}})
+  end
+
+  # A snapshot is the overview plus the watcher's own bookkeeping: `:host_id`, `:observed_at`, an
+  # `:age_ms` stamped on the way out, and a per-pane activity verdict. None of it belongs in this
+  # response. The SPA is an upstream fork we merge from and this route's body is its contract, so
+  # a poll answered from cache must be indistinguishable from the same poll answered live — a
+  # field that appears only when the cache happens to be warm is a shape that flickers, and the
+  # consumer that eventually depends on it will do so by accident.
+  defp overview_body(snapshot) do
+    %{
+      available: Map.get(snapshot, :available, false),
+      sessions: snapshot |> Map.get(:sessions, []) |> Enum.map(&strip_session/1)
+    }
+  end
+
+  defp strip_session(session),
+    do: Map.update(session, :windows, [], fn windows -> Enum.map(windows, &strip_window/1) end)
+
+  defp strip_window(window),
+    do:
+      Map.update(window, :panes, [], fn panes ->
+        Enum.map(panes, &Map.drop(&1, @watcher_pane_keys))
+      end)
+
   # PUT /tmux_monitor/:hostId/tags  body {sessionName, tags: string[]}
   def set_tags(conn, %{"hostId" => host_id_param} = params) do
-    user_id = conn.assigns.current_user_id
+    with_host(conn, host_id_param, fn conn, host ->
+      session_name = params["sessionName"]
 
-    case require_host(conn, host_id_param, user_id) do
-      {:error, conn} ->
-        conn
+      cond do
+        not valid_session_name?(session_name) ->
+          error(conn, 400, "Missing session name")
 
-      {:ok, host} ->
-        session_name = params["sessionName"]
+        not valid_tags?(params["tags"]) ->
+          error(conn, 400, "Tags must be an array of strings")
 
-        cond do
-          not valid_session_name?(session_name) ->
-            error(conn, 400, "Missing session name")
+        true ->
+          {:ok, clean} =
+            Tmux.set_session_tags(
+              conn.assigns.current_user_id,
+              host.id,
+              session_name,
+              params["tags"]
+            )
 
-          not valid_tags?(params["tags"]) ->
-            error(conn, 400, "Tags must be an array of strings")
-
-          true ->
-            {:ok, clean} = Tmux.set_session_tags(user_id, host.id, session_name, params["tags"])
-            json(conn, %{sessionName: session_name, tags: clean})
-        end
-    end
+          json(conn, %{sessionName: session_name, tags: clean})
+      end
+    end)
   end
 
   # --- mutating actions --------------------------------------------------------
@@ -357,6 +455,9 @@ defmodule TermelixWeb.TmuxController do
   # budget: a wait costs no SSH of its own (it rides the watcher that is already polling), and
   # counting it would penalise exactly the pattern this endpoint exists to encourage — waiting
   # instead of polling.
+  #
+  # It does hold a connection for up to fifteen minutes, so it takes a wait slot, from the same
+  # ceilings as the agent door (`Termelix.Agent.with_wait_slot/3`): per pane, per user, per node.
   def wait(conn, %{"hostId" => host_id_param} = params) do
     user_id = conn.assigns.current_user_id
 
@@ -365,9 +466,18 @@ defmodule TermelixWeb.TmuxController do
       until = parse_until(params["until"])
       timeout = params |> Map.get("timeoutMs") |> to_int() |> clamp_wait_timeout()
 
-      case Orchestrator.wait(user_id, host.id, pane, until: until, timeout_ms: timeout) do
+      waited =
+        Termelix.Agent.with_wait_slot(user_id, pane, fn ->
+          Orchestrator.wait(user_id, host.id, pane, until: until, timeout_ms: timeout)
+        end)
+
+      case waited do
         {:ok, result} ->
           json(conn, %{ok: true, paneId: pane, state: result.state, waitedMs: result[:waited_ms]})
+
+        {:error, reason}
+        when reason in [:too_many_waits, :too_many_waits_pane, :too_many_waits_node] ->
+          error(conn, 429, Termelix.Agent.message(reason))
 
         {:error, :timeout, result} ->
           # 200, not 408. A wait that ran its course without the pane changing is a correct
@@ -515,10 +625,28 @@ defmodule TermelixWeb.TmuxController do
   # --- action combinators ------------------------------------------------------
 
   # Run `fun` with the gated host, else the error response require_host already wrote.
+  #
+  # Also enforces the same per-(user, host) orchestration budget `with_orchestration` uses.
+  # Every route reaching this combinator either fans out live SSH work of its own (search,
+  # metrics) or mutates a session/window/pane on the remote host, and nothing downstream limits
+  # how fast either can be triggered — a `search` alone runs `capture-pane` over up to 100 panes
+  # per call. The cache-served overview routes (`overview`, `overview_all`) do not call this and
+  # stay ungated.
   defp with_host(conn, host_id_param, fun) do
-    case require_host(conn, host_id_param, conn.assigns.current_user_id) do
-      {:error, conn} -> conn
-      {:ok, host} -> fun.(conn, host)
+    user_id = conn.assigns.current_user_id
+
+    with {:ok, host} <- require_host(conn, host_id_param, user_id),
+         :ok <- RateLimiter.check_orchestrate(user_id, host.id) do
+      RateLimiter.record_orchestrate(user_id, host.id)
+      fun.(conn, host)
+    else
+      {:error, %Plug.Conn{} = conn} ->
+        conn
+
+      {:error, retry_after} when is_integer(retry_after) ->
+        conn
+        |> put_resp_header("retry-after", Integer.to_string(retry_after))
+        |> error(429, "Too many tmux commands for this host")
     end
   end
 

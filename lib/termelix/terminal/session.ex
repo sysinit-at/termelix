@@ -56,7 +56,9 @@ defmodule Termelix.Terminal.Session do
   @doc """
   Start a session: spawns the SSH client, which connects asynchronously.
 
-  `opts` carries `:id`, `:user_id`, `:host_id`, `:host_name`, `:conn_opts`, and optionally
+  `opts` carries `:id`, `:user_id`, `:host_id`, `:host_name`, `:conn_opts`, `:record`,
+  `:auth_session_id` (the `sessions` row that authorized the socket this session was opened
+  from, `nil` when there isn't one — see `SessionManager.stop_auth_session/2`), and optionally
   `:tmux` — the host's tmux-shell decision, resolved by the caller from the host row (never
   from an SPA field):
 
@@ -188,6 +190,8 @@ defmodule Termelix.Terminal.Session do
       include_shared_binaries: false
     })
 
+    {recorder, recorder_mod} = start_recorder(opts)
+
     case SSH.Client.start_link(client_opts) do
       {:ok, client} ->
         {:ok, _} =
@@ -195,6 +199,9 @@ defmodule Termelix.Terminal.Session do
             user_id: opts.user_id,
             host_id: opts.host_id,
             host_name: opts.host_name,
+            # The `sessions` row that authorized the socket this session was opened from, or
+            # `nil` — see `SessionManager.create/5` and `SessionManager.stop_auth_session/2`.
+            auth_session_id: Map.get(opts, :auth_session_id),
             created_at: System.system_time(:millisecond),
             # Registration happens here, but `SSH.Client.start_link/1` above only *starts* the
             # handshake — it runs in the client's `handle_continue/2`. So a session is listed
@@ -232,7 +239,10 @@ defmodule Termelix.Terminal.Session do
            # Resolved once, here: the wrapping decision and the session name must be identical
            # for every connect of this (user, host), so nothing about them may depend on this
            # process. `tmux_session_name` stays nil until the command is actually typed.
-           recorder: start_recorder(opts),
+           recorder: recorder,
+           # The writer module chosen for this recording (asciicast or NDJSON). Held next to the
+           # pid so the three tap sites dispatch through it rather than a hard-coded module.
+           recorder_mod: recorder_mod,
            tmux: tmux_config(opts),
            tmux_session_name: nil,
            created_at: System.system_time(:millisecond)
@@ -317,6 +327,9 @@ defmodule Termelix.Terminal.Session do
 
   def handle_cast({:resize, cols, rows}, state) do
     SSH.Client.resize(state.client, cols, rows)
+    # A resize is a seek anchor for the recording: note it so the sidecar index (NDJSON format)
+    # carries it. Cast like the data path, so a slow recorder never stalls a resize.
+    if is_pid(state[:recorder]), do: state.recorder_mod.resize(state.recorder, cols, rows)
     {:noreply, state}
   end
 
@@ -335,7 +348,7 @@ defmodule Termelix.Terminal.Session do
   # Shell output: buffer (capped) + forward to the attached socket + record.
   def handle_info({:ssh_data, data}, state) do
     # A cast, so a slow disk shows up as a lagging transcript and never as a lagging terminal.
-    if is_pid(state[:recorder]), do: Recorder.record(state.recorder, data)
+    if is_pid(state[:recorder]), do: state.recorder_mod.record(state.recorder, data)
 
     # Append FIRST, so the sequence forwarded with the chunk is the offset of its last byte.
     # That is what a client stores and sends back on reattach.
@@ -396,7 +409,7 @@ defmodule Termelix.Terminal.Session do
     # The recorder first: its trailer is what marks the transcript as cleanly closed, and it
     # cannot be written once this process is gone.
     if is_pid(state[:recorder]) and Process.alive?(state.recorder),
-      do: Recorder.stop(state.recorder)
+      do: state.recorder_mod.stop(state.recorder)
 
     if is_pid(state[:client]) and Process.alive?(state.client), do: SSH.Client.close(state.client)
     :ok
@@ -417,18 +430,24 @@ defmodule Termelix.Terminal.Session do
   # A recorder that will not start is logged and skipped, never fatal. Trading a working shell
   # for a missing transcript is a bad exchange in the moment, and the operator can fix neither
   # while they are trying to work.
+  # Returns `{recorder_pid_or_nil, writer_module}`. The module is carried by the record opts
+  # (`:writer_mod`, chosen by `TerminalSocket.recording_opts/5` from the format setting) and
+  # defaults to the asciicast `Recorder`. The module is stored even when the pid is nil, so the
+  # tap sites can call through it unconditionally.
   defp start_recorder(%{record: %{key: key} = record}) when is_binary(key) do
-    case Recorder.start_link(record) do
+    mod = Map.get(record, :writer_mod, Recorder)
+
+    case mod.start_link(record) do
       {:ok, pid} ->
-        pid
+        {pid, mod}
 
       other ->
         Logger.warning("session recorder did not start: #{inspect(other)}")
-        nil
+        {nil, mod}
     end
   end
 
-  defp start_recorder(_opts), do: nil
+  defp start_recorder(_opts), do: {nil, Recorder}
 
   defp tmux_config(opts) do
     config = Map.get(opts, :tmux) || %{}
@@ -575,13 +594,13 @@ defmodule Termelix.Terminal.Session do
             "(#{n} queued, limit #{@ws_queue_limit}); detaching"
         )
 
-        # This does NOT terminate the socket. Bandit runs the WebSock handler inside a
-        # ThousandIsland handler that traps exits (thousand_island/lib/thousand_island/
-        # handler.ex:356), so the signal arrives as a plain {:EXIT, ...} message, which
-        # TerminalSocket's catch-all handle_info/2 (terminal_socket.ex:67) discards. The browser
-        # keeps showing "connected" until this session expires ~30 min later. Killing the socket
-        # for real needs a protocol change (P9) — until then, the warning above is the only
-        # evidence a stall happened.
+        # Bandit runs the WebSock handler inside a ThousandIsland handler that traps exits
+        # (thousand_island/lib/thousand_island/handler.ex:356), so this arrives there as a plain
+        # `{:EXIT, _, {:shutdown, :stalled}}` message rather than killing the process. That used
+        # to fall into `TerminalSocket`'s catch-all and be discarded, leaving the browser showing
+        # "connected" against a socket the server had already written off until the session
+        # expired ~30 minutes later. It now has its own clause (terminal_socket.ex, the
+        # `{:EXIT, _pid, {:shutdown, :stalled}}` head) and stops the socket for real.
         Process.exit(ws, {:shutdown, :stalled})
         detach_ws(state, :stalled)
 

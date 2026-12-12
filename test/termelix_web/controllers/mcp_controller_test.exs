@@ -86,17 +86,71 @@ defmodule TermelixWeb.McpControllerTest do
       assert "list_hosts" in names
       assert "list_panes" in names
       assert "capture_pane" in names
+      # The inbox read tool gates on tmux:read too.
+      assert "list_input_requests" in names
+      # And listing queued prompts is a read.
+      assert "list_queued_prompts" in names
 
       # An agent offered a tool it will be refused will call it, read the error as a transient
       # fault, and retry. The honest list is the one it can actually use.
       refute "run_command" in names
       refute "send_keys" in names
       refute "wait_for_pane" in names
+      # Answering types into a live terminal — tmux:write, not offered to a reader.
+      refute "answer_input_request" in names
+      # Enqueuing and cancelling a queued prompt type into a live terminal too — tmux:write.
+      refute "enqueue_prompt" in names
+      refute "cancel_queued_prompt" in names
     end
 
     test "a full key sees all of them", ctx do
       tools = rpc(ctx.full, "tools/list") |> json_response(200) |> get_in(["result", "tools"])
-      assert length(tools) == 7
+      names = Enum.map(tools, & &1["name"])
+      assert length(tools) == 16
+      assert "list_agent_history" in names
+      assert "list_input_requests" in names
+      assert "answer_input_request" in names
+      assert "enqueue_prompt" in names
+      assert "list_queued_prompts" in names
+      assert "cancel_queued_prompt" in names
+      # Feature 4's escape hatch — offered to every key (scope: nil), like list_hosts.
+      assert "wait_for_approval" in names
+    end
+
+    test "wait_for_approval is offered to every key, even a read-only one", ctx do
+      # scope: nil — a key must be able to wait on an approval a gated verb just handed it, whatever
+      # scopes it holds.
+      names =
+        rpc(ctx.read, "tools/list")
+        |> json_response(200)
+        |> get_in(["result", "tools"])
+        |> Enum.map(& &1["name"])
+
+      assert "wait_for_approval" in names
+    end
+
+    test "the wait tools appear only for a key that holds tmux:wait", ctx do
+      # `wait_for_output` and `run_and_wait` both gate on tmux:wait. `run_and_wait` also needs
+      # tmux:write, which the core re-checks — a single tool `scope` field cannot express "both",
+      # so the honest listing is "offered to a wait-capable key", and the core is the real gate.
+      wait_names =
+        rpc(ctx.wait_only, "tools/list")
+        |> json_response(200)
+        |> get_in(["result", "tools"])
+        |> Enum.map(& &1["name"])
+
+      assert "wait_for_output" in wait_names
+      assert "run_and_wait" in wait_names
+
+      # A read-only key holds no tmux:wait, so neither is offered.
+      read_names =
+        rpc(ctx.read, "tools/list")
+        |> json_response(200)
+        |> get_in(["result", "tools"])
+        |> Enum.map(& &1["name"])
+
+      refute "wait_for_output" in read_names
+      refute "run_and_wait" in read_names
     end
 
     test "list_hosts is offered to every key, including one with no read scope", ctx do
@@ -117,6 +171,13 @@ defmodule TermelixWeb.McpControllerTest do
       refute "capture_pane" in names
       refute "run_command" in names
       refute "send_keys" in names
+      refute "list_input_requests" in names
+      refute "answer_input_request" in names
+      # The prompt-queue tools gate on read (list) or write (enqueue/cancel) — a wait-only key
+      # holds neither.
+      refute "enqueue_prompt" in names
+      refute "list_queued_prompts" in names
+      refute "cancel_queued_prompt" in names
     end
 
     test "every tool ships a usable input schema", ctx do
@@ -227,6 +288,247 @@ defmodule TermelixWeb.McpControllerTest do
     test "the request id is echoed, so a client can match replies", ctx do
       body = rpc(ctx.full, "initialize", nil, 4242) |> json_response(200)
       assert body["id"] == 4242
+    end
+  end
+
+  describe "the prompt queue over MCP" do
+    test "enqueue_prompt is a tmux:write tool — a read key is refused at dispatch", ctx do
+      body =
+        rpc(ctx.read, "tools/call", %{
+          name: "enqueue_prompt",
+          arguments: %{hostId: ctx.host.id, paneId: "%1", text: "run the tests"}
+        })
+        |> json_response(200)
+
+      assert body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      assert text =~ "tmux:write"
+    end
+
+    test "list_queued_prompts is a read tool and returns an empty list when nothing is queued",
+         ctx do
+      body =
+        rpc(ctx.read, "tools/call", %{
+          name: "list_queued_prompts",
+          arguments: %{hostId: ctx.host.id}
+        })
+        |> json_response(200)
+
+      refute body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      assert Jason.decode!(text)["prompts"] == []
+    end
+
+    test "cancelling a prompt that was never queued is a not-found tool error", ctx do
+      body =
+        rpc(ctx.full, "tools/call", %{
+          name: "cancel_queued_prompt",
+          arguments: %{hostId: ctx.host.id, itemId: "nope"}
+        })
+        |> json_response(200)
+
+      assert body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      assert text =~ "queued prompt"
+    end
+  end
+
+  describe "web approval over MCP (Feature 4)" do
+    setup do
+      Termelix.WebApproval.reset_all()
+      Application.put_env(:termelix, :web_approval_enabled, true)
+      Application.put_env(:termelix, :web_approval_default_on, true)
+
+      on_exit(fn ->
+        Application.delete_env(:termelix, :web_approval_enabled)
+        Application.delete_env(:termelix, :web_approval_default_on)
+        Termelix.WebApproval.reset_all()
+      end)
+
+      :ok
+    end
+
+    test "a gated tool rides isError:true with the approval_required payload (code included)",
+         ctx do
+      body =
+        rpc(ctx.full, "tools/call", %{
+          name: "run_command",
+          arguments: %{hostId: ctx.host.id, paneId: "%1", command: "ls"}
+        })
+        |> json_response(200)
+
+      # MCP's "the tool said no" — a 200 on the wire, isError on the result.
+      assert body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      payload = Jason.decode!(text)
+
+      assert payload["error"] == "approval_required"
+      assert payload["code"] =~ ~r/^[0-9A-F]{4}-[0-9A-F]{4}$/
+      assert payload["approvalId"]
+      assert payload["hostId"] == ctx.host.id
+    end
+
+    test "door parity: the MCP and REST approval_required bodies carry the SAME field set", ctx do
+      rest =
+        build_conn()
+        |> put_req_header("authorization", "Bearer #{ctx.full}")
+        |> post("/agent/hosts/#{ctx.host.id}/dispatch", %{paneId: "%1", command: "ls"})
+        |> json_response(202)
+
+      mcp =
+        rpc(ctx.full, "tools/call", %{
+          name: "run_command",
+          arguments: %{hostId: ctx.host.id, paneId: "%1", command: "ls"}
+        })
+        |> json_response(200)
+        |> get_in(["result", "content"])
+        |> hd()
+        |> Map.fetch!("text")
+        |> Jason.decode!()
+
+      assert Map.keys(rest) |> Enum.sort() == Map.keys(mcp) |> Enum.sort()
+    end
+  end
+
+  describe "dryRun" do
+    setup do
+      Termelix.WebApproval.reset_all()
+      Termelix.RateLimiter.reset_all()
+
+      on_exit(fn ->
+        Application.delete_env(:termelix, :web_approval_enabled)
+        Application.delete_env(:termelix, :web_approval_default_on)
+        Termelix.WebApproval.reset_all()
+        Termelix.RateLimiter.reset_all()
+      end)
+
+      :ok
+    end
+
+    @write_tools ~w(open_session run_command send_keys run_and_wait answer_input_request
+                    enqueue_prompt cancel_queued_prompt)
+
+    test "every write tool advertises dryRun, and no read tool does", ctx do
+      tools = rpc(ctx.full, "tools/list") |> json_response(200) |> get_in(["result", "tools"])
+
+      for tool <- tools do
+        has_dry_run = Map.has_key?(tool["inputSchema"]["properties"], "dryRun")
+        assert has_dry_run == tool["name"] in @write_tools, tool["name"]
+
+        if has_dry_run do
+          assert tool["inputSchema"]["properties"]["dryRun"]["type"] == "boolean"
+        end
+      end
+    end
+
+    test "run_command with dryRun resolves without running, and is not an MCP error", ctx do
+      body =
+        rpc(ctx.full, "tools/call", %{
+          name: "run_command",
+          arguments: %{hostId: ctx.host.id, paneId: "%1", command: "ls", dryRun: true}
+        })
+        |> json_response(200)
+
+      refute body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      payload = Jason.decode!(text)
+
+      assert payload["dryRun"] == true
+      assert payload["wouldRun"] == true
+      assert payload["verb"] == "dispatch"
+      assert payload["approval"] == "not_required"
+      assert Termelix.RateLimiter.check_orchestrate(ctx.user.id, ctx.host.id) == :ok
+    end
+
+    test "every write tool answers a dry run through the MCP door", ctx do
+      args = %{hostId: ctx.host.id, paneId: "%1", dryRun: true}
+
+      calls = [
+        {"open_session", %{hostId: ctx.host.id, session: "dry", dryRun: true}, "ensure_session"},
+        {"run_command", Map.put(args, :command, "ls"), "dispatch"},
+        {"send_keys", Map.put(args, :text, "y"), "send_keys"},
+        {"run_and_wait", Map.put(args, :command, "ls"), "dispatch_wait"},
+        {"enqueue_prompt", Map.put(args, :text, "go"), "enqueue_prompt"},
+        {"cancel_queued_prompt", %{hostId: ctx.host.id, itemId: "x", dryRun: true},
+         "cancel_queued"}
+      ]
+
+      for {name, arguments, verb} <- calls do
+        body =
+          rpc(ctx.full, "tools/call", %{name: name, arguments: arguments}) |> json_response(200)
+
+        refute body["result"]["isError"], name
+        [%{"text" => text}] = body["result"]["content"]
+        assert %{"dryRun" => true, "verb" => ^verb} = Jason.decode!(text)
+      end
+    end
+
+    test "a dry run on a protected host mints no approval through the MCP door either", ctx do
+      Application.put_env(:termelix, :web_approval_enabled, true)
+      Application.put_env(:termelix, :web_approval_default_on, true)
+
+      body =
+        rpc(ctx.full, "tools/call", %{
+          name: "run_command",
+          arguments: %{hostId: ctx.host.id, paneId: "%1", command: "ls", dryRun: true}
+        })
+        |> json_response(200)
+
+      [%{"text" => text}] = body["result"]["content"]
+      payload = Jason.decode!(text)
+
+      assert payload["approval"] == "required"
+      assert payload["wouldRun"] == false
+      refute Map.has_key?(payload, "approvalId")
+      assert Termelix.WebApproval.list_pending(ctx.user.id) == []
+    end
+  end
+
+  describe "list_agent_history" do
+    test "a read key is offered it and gets its own (empty) history", ctx do
+      names =
+        rpc(ctx.read, "tools/list")
+        |> json_response(200)
+        |> get_in(["result", "tools"])
+        |> Enum.map(& &1["name"])
+
+      assert "list_agent_history" in names
+
+      body =
+        rpc(ctx.read, "tools/call", %{name: "list_agent_history", arguments: %{limit: 5}})
+        |> json_response(200)
+
+      refute body["result"]["isError"]
+      [%{"text" => text}] = body["result"]["content"]
+      assert %{"entries" => [], "nextBefore" => nil, "limit" => 5} = Jason.decode!(text)
+    end
+
+    test "a dry run made through MCP shows up in that key's history", ctx do
+      rpc(ctx.full, "tools/call", %{
+        name: "run_command",
+        arguments: %{hostId: ctx.host.id, paneId: "%1", command: "ls", dryRun: true}
+      })
+
+      body =
+        rpc(ctx.full, "tools/call", %{name: "list_agent_history", arguments: %{}})
+        |> json_response(200)
+
+      [%{"text" => text}] = body["result"]["content"]
+
+      assert [%{"verb" => "dispatch", "dryRun" => true, "hostId" => host_id}] =
+               Jason.decode!(text)["entries"]
+
+      assert host_id == ctx.host.id
+    end
+
+    test "a wait-only key is not offered it", ctx do
+      names =
+        rpc(ctx.wait_only, "tools/list")
+        |> json_response(200)
+        |> get_in(["result", "tools"])
+        |> Enum.map(& &1["name"])
+
+      refute "list_agent_history" in names
     end
   end
 end

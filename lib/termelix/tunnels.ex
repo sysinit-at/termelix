@@ -49,6 +49,16 @@ defmodule Termelix.Tunnels do
 
   @default_bind_host "127.0.0.1"
   @public_bind_setting "tunnel_allow_public_bind"
+  @default_retry_interval_ms 5000
+
+  # `Tunnel.stop/1`'s kill fallback (the wedged-tunnel path, past its own 5 s
+  # `GenServer.stop` bound) waits for the killed pid itself to be gone, but Registry's own
+  # `{user_id, name}` cleanup runs in a separate process reacting to its OWN `:DOWN`, and can
+  # still land a beat later. `start_new_tunnel/2` below retries `:name_taken` into that
+  # already-small gap rather than surfacing it — 5 tries, 10ms apart, is two orders of
+  # magnitude past what closing an ETS row on a `:DOWN` takes.
+  @name_taken_retries 5
+  @name_taken_retry_delay_ms 10
 
   @doc """
   Start (or restart) a local port forward from a connect request. `params` is the raw
@@ -56,12 +66,17 @@ defmodule Termelix.Tunnels do
   :access_denied}` when the source host is not owned/resolvable, `{:error,
   :bind_host_not_allowed}` when `bindHost` leaves loopback without the admin opt-in, or
   `{:error, reason}`.
+
+  `auth_session_id`, when given, is the `sessions` row that authorized the request — carried
+  into the Registry value so `stop_auth_session/2` can stop exactly the tunnels ONE session
+  opened (single-session revocation), same reasoning as
+  `Termelix.Terminal.SessionManager.stop_auth_session/2`.
   """
-  @spec connect(String.t(), map()) :: {:ok, String.t()} | {:error, term()}
-  def connect(user_id, params) do
+  @spec connect(String.t(), map(), String.t() | nil) :: {:ok, String.t()} | {:error, term()}
+  def connect(user_id, params, auth_session_id \\ nil) do
     name = params["name"]
 
-    with {:ok, config} <- build_config(user_id, name, params) do
+    with {:ok, config} <- build_config(user_id, name, params, auth_session_id) do
       # Reconnect semantics: replace any existing tunnel with this name (Node
       # cleanupTunnelResources before connectSSHTunnel).
       case lookup(name, user_id) do
@@ -69,9 +84,14 @@ defmodule Termelix.Tunnels do
         pid -> Tunnel.stop(pid)
       end
 
-      case DynamicSupervisor.start_child(@supervisor, {Tunnel, config}) do
+      case start_new_tunnel(config) do
         {:ok, _pid} -> {:ok, name}
         {:error, {:already_started, _pid}} -> {:ok, name}
+        # Retries in `start_new_tunnel/2` exhausted — an unlikely, genuinely stuck Registry
+        # entry rather than the ordinary async-cleanup gap. Same defensive mapping
+        # `:already_started` gets: a live process is presumably still answering to this name,
+        # so the caller's request reads as satisfied rather than a 500.
+        {:error, :name_taken} -> {:ok, name}
         {:error, reason} -> {:error, reason}
       end
     end
@@ -86,7 +106,33 @@ defmodule Termelix.Tunnels do
     end
 
     # Nudge SSE subscribers to recompute now that the entry is gone.
-    Phoenix.PubSub.broadcast(Termelix.PubSub, @topic, {:tunnel_status, name, :disconnected})
+    broadcast_status(user_id, name, :disconnected)
+    :ok
+  end
+
+  @doc """
+  The per-user status topic. A status stream subscribes to THIS, not to the global one.
+
+  Every tunnel event used to land on a single node-wide topic, so one user connecting a tunnel
+  woke every other user's open SSE stream and made each of them re-render its own full snapshot
+  — work proportional to (tunnel events × open streams) for a result that was, for all but one
+  of them, byte-identical to what was already sent. Ownership cannot be recovered from the
+  message either: the name is user-chosen and the `:disconnected` broadcast fires *after* the
+  Registry entry is gone, so there is nothing left to look the owner up in. Hence a topic per
+  user — the subscription is the filter.
+  """
+  @spec user_topic(String.t()) :: String.t()
+  def user_topic(user_id), do: @topic <> ":" <> user_id
+
+  @doc false
+  @spec broadcast_status(String.t(), String.t(), atom()) :: :ok
+  def broadcast_status(user_id, name, status) do
+    message = {:tunnel_status, name, status}
+    # The global topic stays. It is the older contract and nothing in this repo proves it has no
+    # subscriber left (an operator's `:observer`, a future cross-user view); the per-user topic
+    # is an addition, not a replacement.
+    Phoenix.PubSub.broadcast(Termelix.PubSub, @topic, message)
+    Phoenix.PubSub.broadcast(Termelix.PubSub, user_topic(user_id), message)
     :ok
   end
 
@@ -100,6 +146,32 @@ defmodule Termelix.Tunnels do
   @spec stop_user_tunnels(String.t()) :: non_neg_integer()
   def stop_user_tunnels(user_id) do
     names = Registry.select(@registry, [{{{user_id, :"$1"}, :_, :_}, [], [:"$1"]}])
+    Enum.each(names, &disconnect(user_id, &1))
+    length(names)
+  end
+
+  @doc """
+  Stop the tunnels belonging to `user_id` that were opened by ONE auth session
+  (`auth_session_id`, a `sessions` row id), returning how many were stopped.
+
+  The data-plane half of *single-session* revocation
+  (`Termelix.Revocation.revoke_session/2`), distinct from `stop_user_tunnels/1`: revoking one
+  of several sessions a user holds must not touch a tunnel another, still-valid session opened.
+  `nil` is refused rather than matched, for the same reason
+  `Termelix.Terminal.SessionManager.stop_auth_session/2` refuses it: a tunnel opened before
+  this field existed (or by a caller with no auth session id) also carries
+  `auth_session_id: nil`, and a `nil` argument here must never mass-match every one of them.
+  """
+  @spec stop_auth_session(String.t(), String.t() | nil) :: non_neg_integer()
+  def stop_auth_session(_user_id, nil), do: 0
+
+  def stop_auth_session(user_id, auth_session_id) do
+    names =
+      @registry
+      |> Registry.select([{{{user_id, :"$1"}, :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+      |> Enum.filter(fn {_name, meta} -> meta.auth_session_id == auth_session_id end)
+      |> Enum.map(fn {name, _meta} -> name end)
+
     Enum.each(names, &disconnect(user_id, &1))
     length(names)
   end
@@ -133,12 +205,30 @@ defmodule Termelix.Tunnels do
     end
   end
 
+  # See the moduledoc note at `@name_taken_retries` above.
+  defp start_new_tunnel(config, attempts_left \\ @name_taken_retries)
+
+  defp start_new_tunnel(config, attempts_left) when attempts_left > 1 do
+    case DynamicSupervisor.start_child(@supervisor, {Tunnel, config}) do
+      {:error, :name_taken} ->
+        Process.sleep(@name_taken_retry_delay_ms)
+        start_new_tunnel(config, attempts_left - 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp start_new_tunnel(config, _attempts_left) do
+    DynamicSupervisor.start_child(@supervisor, {Tunnel, config})
+  end
+
   # --- config building ------------------------------------------------------
 
-  defp build_config(_user_id, nil, _params), do: {:error, :invalid}
-  defp build_config(_user_id, "", _params), do: {:error, :invalid}
+  defp build_config(_user_id, nil, _params, _auth_session_id), do: {:error, :invalid}
+  defp build_config(_user_id, "", _params, _auth_session_id), do: {:error, :invalid}
 
-  defp build_config(user_id, name, params) do
+  defp build_config(user_id, name, params, auth_session_id) do
     with {:ok, bind_host} <- bind_host(params),
          {:ok, conn_opts, host_id} <- resolve_source(user_id, params) do
       {:ok,
@@ -152,8 +242,9 @@ defmodule Termelix.Tunnels do
          connect_to_host: connect_to_host(params),
          connect_to_port: to_int(params["endpointPort"]) || 0,
          max_retries: to_int(params["maxRetries"]) || 3,
-         retry_interval: to_int(params["retryInterval"]) || 5000,
-         conn_opts: conn_opts
+         retry_interval: retry_interval(params["retryInterval"]),
+         conn_opts: conn_opts,
+         auth_session_id: auth_session_id
        }}
     end
   end
@@ -201,7 +292,7 @@ defmodule Termelix.Tunnels do
 
   # Source credentials come from the owned host row, never the request body.
   defp resolve_source(user_id, params) do
-    case to_int(params["sourceHostId"]) do
+    case host_id(params["sourceHostId"]) do
       nil ->
         {:error, :access_denied}
 
@@ -251,6 +342,30 @@ defmodule Termelix.Tunnels do
   defp connect_to_host(params) do
     nonblank(params["targetHost"]) || nonblank(params["endpointHost"]) || "127.0.0.1"
   end
+
+  @doc false
+  # Milliseconds between reconnects. A negative value made `Process.send_after/3` raise on the
+  # first reconnect, and zero redialled with no pause, so both get the default.
+  @spec retry_interval(term()) :: pos_integer()
+  def retry_interval(value) do
+    case to_int(value) do
+      ms when is_integer(ms) and ms > 0 -> ms
+      _ -> @default_retry_interval_ms
+    end
+  end
+
+  # A host id is the whole value or nothing. `TunnelController`'s connect-policy gate reads it
+  # the same way, so the two cannot disagree on which host a request names.
+  defp host_id(v) when is_integer(v), do: v
+
+  defp host_id(v) when is_binary(v) do
+    case Integer.parse(v) do
+      {n, ""} -> n
+      _ -> nil
+    end
+  end
+
+  defp host_id(_), do: nil
 
   defp to_int(v) when is_integer(v), do: v
 

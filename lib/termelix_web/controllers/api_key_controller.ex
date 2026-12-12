@@ -11,8 +11,14 @@ defmodule TermelixWeb.ApiKeyController do
   alias Termelix.ApiKeys
 
   def index(conn, _params) do
+    # Ticket-derived keys (`tmxk_…`, minted at redemption) are real `api_keys` rows so every key
+    # seam handles them unchanged — but they are not something this human made, so they are kept
+    # out of the human listing or it stops being an honest inventory of the caller's own keys.
     keys =
-      conn.assigns.current_user_id |> ApiKeys.list_for_user() |> Enum.map(&ApiKeys.to_public/1)
+      conn.assigns.current_user_id
+      |> ApiKeys.list_for_user()
+      |> Enum.reject(&ApiKeys.ticket_derived?/1)
+      |> Enum.map(&ApiKeys.to_public/1)
 
     json(conn, %{keys: keys, availableScopes: ApiKeys.scopes()})
   end

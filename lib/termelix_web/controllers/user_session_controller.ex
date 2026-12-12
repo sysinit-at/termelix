@@ -5,8 +5,11 @@ defmodule TermelixWeb.UserSessionController do
 
   Sessions: a user sees their own live sessions; an admin sees every session, enriched with
   the owning username and a `isCurrentSession` flag against the JWT's `sessionId`. Revocation
-  deletes the row and is ownership-enforced (admins may revoke any). `revoke-all` optionally
-  spares the current session and, for admins, may target another user.
+  deletes the row and is ownership-enforced (admins may revoke any) — and, since the row alone
+  never carried the live connections it authorized, also stops the terminal sessions and
+  tunnels THAT session opened (`Termelix.Revocation.revoke_session/2`), leaving any other
+  session's shells and tunnels untouched. `revoke-all` optionally spares the current session
+  and, for admins, may target another user.
 
   Data access: `data-status` reports whether the server can decrypt the user's data;
   `unlock-data` re-verifies the password (on the login rate-limit budget) and refreshes the
@@ -18,15 +21,15 @@ defmodule TermelixWeb.UserSessionController do
 
   import Plug.Conn
   import TermelixWeb.AuthHelpers, only: [put_jwt_cookie: 3]
-  import TermelixWeb.ControllerHelpers, only: [client_ip: 1]
+  import TermelixWeb.ControllerHelpers, only: [auth_session_id: 1, client_ip: 1]
 
-  alias Termelix.{Accounts, Admin, Audit, RateLimiter, Sessions}
+  alias Termelix.{Accounts, Admin, Audit, RateLimiter, Revocation, Sessions}
   alias Termelix.Crypto.UserKeyManager
 
   # GET /users/sessions
   def sessions(conn, _params) do
     user = conn.assigns.current_user
-    current_sid = current_session_id(conn)
+    current_sid = auth_session_id(conn)
 
     if user.isAdmin == true do
       usernames = Map.new(Admin.list_users(), &{&1.id, &1.username})
@@ -59,6 +62,11 @@ defmodule TermelixWeb.UserSessionController do
           error(conn, 403, "Not authorized to revoke this session")
         else
           Accounts.revoke_session(session_id)
+          # Rows first, connections second — same order `Accounts.revoke_all_sessions/1`
+          # documents. Otherwise a request still carrying this session's (not-yet-deleted)
+          # token could re-open what this call is about to close. Scoped to THIS session: a
+          # stolen cookie's terminal/tunnel dies, a still-valid session's does not.
+          Revocation.revoke_session(session.userId, session_id)
 
           Audit.log(user, "revoke_session", "session", %{
             resource_id: session_id,
@@ -83,7 +91,7 @@ defmodule TermelixWeb.UserSessionController do
         error(conn, 403, "Not authorized to revoke sessions for other users")
 
       {:ok, revoke_user_id} ->
-        except_sid = if except_current?, do: current_session_id(conn), else: nil
+        except_sid = if except_current?, do: auth_session_id(conn), else: nil
         count = Sessions.revoke_all_for_user(revoke_user_id, except_sid)
 
         target_user =
@@ -198,7 +206,7 @@ defmodule TermelixWeb.UserSessionController do
   # --- unlock helpers --------------------------------------------------------
 
   defp maybe_refresh_session(conn, user) do
-    case current_session_id(conn) do
+    case auth_session_id(conn) do
       sid when is_binary(sid) ->
         case Sessions.refresh_token(user.id, sid) do
           {:ok, token, ttl} -> put_jwt_cookie(conn, token, ttl)
@@ -211,13 +219,6 @@ defmodule TermelixWeb.UserSessionController do
   end
 
   # --- request helpers -------------------------------------------------------
-
-  defp current_session_id(conn) do
-    case conn.assigns[:jwt_claims] do
-      %{"sessionId" => sid} -> sid
-      _ -> nil
-    end
-  end
 
   defp header(conn, name, default) do
     case get_req_header(conn, name) do

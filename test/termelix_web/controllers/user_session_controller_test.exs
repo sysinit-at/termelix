@@ -69,6 +69,25 @@ defmodule TermelixWeb.UserSessionControllerTest do
       assert %{"success" => true} =
                authed(a) |> delete("/users/sessions/#{bob_sid}") |> json_response(200)
     end
+
+    test "stops the terminal session THAT auth session opened, sparing another session's", %{
+      bob: bob,
+      bob_token: session_a
+    } do
+      session_b = login("bob", @bob_pw)
+      sid_a = current_session_id(session_a)
+      sid_b = current_session_id(session_b)
+
+      pid_a = register_fake_terminal_session(bob.id, sid_a)
+      pid_b = register_fake_terminal_session(bob.id, sid_b)
+      on_exit(fn -> if Process.alive?(pid_b), do: Agent.stop(pid_b) end)
+
+      assert %{"success" => true} =
+               authed(session_a) |> delete("/users/sessions/#{sid_a}") |> json_response(200)
+
+      refute Process.alive?(pid_a)
+      assert Process.alive?(pid_b)
+    end
   end
 
   describe "POST /users/sessions/revoke-all" do
@@ -158,4 +177,37 @@ defmodule TermelixWeb.UserSessionControllerTest do
     do:
       Phoenix.ConnTest.build_conn()
       |> Plug.Conn.put_req_header("authorization", "Bearer #{token}")
+
+  # A Registry entry with no real SSH session behind it — same shape
+  # `Termelix.Terminal.Session.init/1` registers (including `auth_session_id`, the field this
+  # test exercises), but the process is a bare `Agent` so `Termelix.Terminal.Session.stop/1`'s
+  # plain `GenServer.stop/3` can actually stop it, the way `session_manager_test.exs`'s
+  # `register_fake_session/2` stands in for a session that only needs to be present, not live.
+  defp register_fake_terminal_session(user_id, auth_session_id) do
+    test_pid = self()
+
+    {:ok, pid} =
+      Agent.start_link(fn ->
+        {:ok, _} =
+          Registry.register(Termelix.Terminal.Registry, Termelix.Id.generate(), %{
+            user_id: user_id,
+            host_id: 1,
+            host_name: "h",
+            auth_session_id: auth_session_id,
+            created_at: System.system_time(:millisecond),
+            ready: true,
+            last_detached_at: nil
+          })
+
+        send(test_pid, :registered)
+      end)
+
+    receive do
+      :registered -> :ok
+    after
+      1000 -> flunk("fake terminal session never registered")
+    end
+
+    pid
+  end
 end

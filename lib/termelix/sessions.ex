@@ -51,6 +51,65 @@ defmodule Termelix.Sessions do
     count
   end
 
+  # Activity is written at most once per interval per session, so a busy client does not turn
+  # every request into a database write. The idle check allows for this lag.
+  @touch_interval_seconds 60
+
+  @doc "How stale `lastActiveAt` may get before `touch/2` writes it again, in seconds."
+  @spec touch_interval_seconds() :: pos_integer()
+  def touch_interval_seconds, do: @touch_interval_seconds
+
+  @doc """
+  Record activity on a session: set `lastActiveAt` to `now`, but only when the stored value is
+  older than `touch_interval_seconds/0`. The condition is part of the UPDATE, so concurrent
+  requests do not all write. Called for every authenticated request and, throttled again in
+  the socket process, for terminal input. Always on, also while idle sign-out is off, so that
+  turning the rule on later does not end sessions that were in use.
+  """
+  @spec touch(String.t() | nil, DateTime.t()) :: :ok
+  def touch(session_id, now \\ DateTime.utc_now())
+
+  def touch(nil, _now), do: :ok
+
+  def touch(session_id, now) do
+    cutoff = now |> DateTime.add(-@touch_interval_seconds, :second) |> DateTime.to_iso8601()
+
+    from(s in Session,
+      where: s.id == ^session_id and (is_nil(s.lastActiveAt) or s.lastActiveAt <= ^cutoff)
+    )
+    |> not_idle(now)
+    |> Repo.update_all(set: [lastActiveAt: DateTime.to_iso8601(now)])
+
+    :ok
+  end
+
+  # Terminal input touches without the HTTP idle check in front of it. A session already past
+  # the idle limit must stay ended, so a late keystroke cannot revive it before the next
+  # request revokes it.
+  defp not_idle(query, now) do
+    case Termelix.Settings.session_idle_minutes() do
+      0 ->
+        query
+
+      minutes ->
+        idle_cutoff =
+          now
+          |> DateTime.add(-(minutes * 60 + @touch_interval_seconds), :second)
+          |> DateTime.to_iso8601()
+
+        from(s in query, where: s.lastActiveAt > ^idle_cutoff)
+    end
+  end
+
+  @doc "True when `session` was touched within the last `touch_interval_seconds/0`."
+  @spec recently_touched?(Session.t(), DateTime.t()) :: boolean()
+  def recently_touched?(%Session{lastActiveAt: last}, now \\ DateTime.utc_now()) do
+    case Termelix.Time.parse_iso8601(last) do
+      {:ok, at} -> DateTime.diff(now, at, :second) < @touch_interval_seconds
+      :error -> false
+    end
+  end
+
   @doc """
   Refresh a session's JWT, keeping the same session id and remaining lifetime
   (`refreshSessionToken`). Returns `{:ok, token, ttl_seconds}` or `:error` when the session is

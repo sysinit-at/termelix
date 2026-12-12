@@ -104,4 +104,95 @@ defmodule Termelix.Crypto.UserKeyManagerTest do
       UserKeyManager.create_user_dek(user_id)
     end
   end
+
+  # This manager owns the DEK cache table, so a raise inside `handle_call/3` does not fail one
+  # call — it drops every cached DEK AND spends one of `Termelix.CoreSupervisor`'s three
+  # restarts. Three concurrent cache misses during a Repo restart (an ordinary login burst)
+  # exhaust that budget and reach the top-level supervisor's own 3-in-5, exiting the
+  # application. A database that is briefly away must degrade per user, not escalate.
+  #
+  # The injection is the real production window, not a mock: `Ecto.Repo.Registry.lookup/1` is
+  # `GenServer.whereis(repo)`, so unregistering the name reproduces exactly what a caller sees
+  # between the Repo dying and `:rest_for_one` restarting it.
+  describe "a database that cannot be read degrades per user instead of killing the manager" do
+    setup do
+      repo_pid = Process.whereis(Termelix.Repo)
+      Process.unregister(Termelix.Repo)
+
+      on_exit(fn ->
+        # `on_exit` runs in a separate process; re-register only if nothing did already.
+        if Process.whereis(Termelix.Repo) == nil and Process.alive?(repo_pid) do
+          Process.register(repo_pid, Termelix.Repo)
+        end
+      end)
+
+      {:ok, repo_pid: repo_pid}
+    end
+
+    test "get_user_dek raises :repo_unavailable and the manager stays alive", %{
+      user_id: user_id
+    } do
+      manager = Process.whereis(UserKeyManager)
+
+      error =
+        assert_raise UserKeyUnavailableError, fn -> UserKeyManager.get_user_dek(user_id) end
+
+      assert error.reason == :repo_unavailable
+      assert error.message =~ "database is unavailable"
+
+      assert Process.alive?(manager)
+      assert Process.whereis(UserKeyManager) == manager
+    end
+
+    test "try_get_user_dek stays nil-returning under a dead repo", %{user_id: user_id} do
+      assert UserKeyManager.try_get_user_dek(user_id) == nil
+      assert Process.alive?(Process.whereis(UserKeyManager))
+    end
+
+    test "has_user_dek? refuses to answer false — a false negative would orphan a live wrap",
+         %{user_id: user_id} do
+      error =
+        assert_raise UserKeyUnavailableError, fn -> UserKeyManager.has_user_dek?(user_id) end
+
+      assert error.reason == :repo_unavailable
+    end
+
+    test "create_user_dek refuses rather than writing over a wrap it could not read", %{
+      user_id: user_id
+    } do
+      error =
+        assert_raise UserKeyUnavailableError, fn -> UserKeyManager.create_user_dek(user_id) end
+
+      assert error.reason == :repo_unavailable
+    end
+
+    test "a burst of concurrent misses does not restart the manager once", %{user_id: user_id} do
+      manager = Process.whereis(UserKeyManager)
+
+      results =
+        1..10
+        |> Task.async_stream(
+          fn i -> UserKeyManager.try_get_user_dek("#{user_id}-#{i}") end,
+          max_concurrency: 10
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.all?(results, &is_nil/1)
+      assert Process.whereis(UserKeyManager) == manager
+      assert Process.alive?(manager)
+    end
+
+    test "the manager recovers as soon as the repo is back", %{
+      user_id: user_id,
+      repo_pid: repo_pid
+    } do
+      assert UserKeyManager.try_get_user_dek(user_id) == nil
+
+      Process.register(repo_pid, Termelix.Repo)
+
+      dek = UserKeyManager.create_user_dek(user_id)
+      assert byte_size(dek) == 32
+      assert UserKeyManager.get_user_dek(user_id) == dek
+    end
+  end
 end

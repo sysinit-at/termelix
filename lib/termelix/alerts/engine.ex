@@ -15,9 +15,23 @@ defmodule Termelix.Alerts.Engine do
 
   Engine state (`%{breach: map, cooldown: map}`, keyed `"<ruleId>:<hostId>"`) lives in the
   caller, which threads it across ticks exactly as the Node singleton kept its
-  `breachStartMap`/`cooldownMap`. Only the `*_threshold` trigger types are handled; host
-  up/down, health-check, and user-login triggers are DEFERRED (their Node evaluators are
-  status/event-driven, not part of the metrics tick).
+  `breachStartMap`/`cooldownMap`.
+
+  ## Two drivers, and only one of them exists
+
+  `evaluate_metrics/3` is driven by a metrics tick — and there is no metrics tick. The Host
+  Metrics collector that fed it was removed with the CPU/mem/disk dashboard, so
+  `cpu_threshold` / `memory_threshold` / `disk_threshold` rules are configured, saved, listed,
+  and cannot fire. That is stated here rather than hidden, because a settings screen offering
+  a rule that can never fire is worse than one that does not offer it.
+
+  `evaluate_status_transition/2` is driven by `Termelix.Metrics.Reachability`, which does
+  exist, and handles the `host_offline` / `host_online` triggers. It is edge-triggered: the
+  prober has already decided that a host CHANGED state, so there is no threshold to cross and
+  no duration to wait out — only the cooldown, which stops a flapping host from sending a
+  notification every thirty seconds.
+
+  `health_check_failure` and `user_login` remain deferred; they have no driver either.
   """
   require Logger
 
@@ -89,6 +103,63 @@ defmodule Termelix.Alerts.Engine do
     new_state
   end
 
+  @doc """
+  Pure evaluation of a reachability transition. Returns `{new_state, fires}`.
+
+  Only the cooldown half of the state is consulted: a transition IS the event, so there is
+  nothing to accumulate. Without the cooldown a host flapping on a bad link would send a
+  notification per probe interval, which is how an alerting system teaches people to ignore it.
+  """
+  @spec decide_status([map()], map(), state(), integer()) :: {state(), [fire()]}
+  def decide_status(rules, transition, state, now) do
+    wanted = trigger_for(transition.to)
+
+    rules
+    |> Enum.filter(&(&1.triggerType == wanted))
+    |> Enum.reduce({state, []}, fn rule, {state, fires} ->
+      key = "#{rule.id}:#{transition.host_id}"
+
+      if cooling_down?(rule, key, state, now) do
+        {state, fires}
+      else
+        {put_in(state.cooldown[key], now), [build_status_fire(rule, transition) | fires]}
+      end
+    end)
+    |> then(fn {state, fires} -> {state, Enum.reverse(fires)} end)
+  end
+
+  @doc """
+  Evaluate a reachability transition against the host's enabled rules, carrying `state`.
+
+  Writes a firing row and dispatches notifications for every rule that fires, and returns the
+  updated state.
+  """
+  @spec evaluate_status_transition(map(), state()) :: state()
+  def evaluate_status_transition(transition, state) do
+    rules = Alerts.list_enabled_rules_for_host(transition.host_id)
+    {new_state, fires} = decide_status(rules, transition, state, now_ms())
+    Enum.each(fires, &fire_alert(&1, transition.host_id))
+    new_state
+  end
+
+  defp trigger_for(:offline), do: "host_offline"
+  defp trigger_for(:online), do: "host_online"
+
+  defp build_status_fire(rule, transition) do
+    name = transition.host_name || "Host ##{transition.host_id}"
+
+    {message, severity} =
+      case transition.to do
+        :offline -> {"Host #{name} is offline", "critical"}
+        :online -> {"Host #{name} is back online", "info"}
+      end
+
+    # `value` is a float column shaped for thresholds. A status change has no measurement, and
+    # inventing one (1.0 for up?) would put a number in the UI that means nothing. nil is the
+    # honest answer and the column takes it.
+    %{rule: rule, value: nil, message: message, severity: severity}
+  end
+
   # --- firing side effects ----------------------------------------------------
 
   defp fire_alert(%{rule: rule, value: value, message: message, severity: severity}, host_id) do
@@ -108,9 +179,21 @@ defmodule Termelix.Alerts.Engine do
 
     payload = build_payload(rule, host_id, host_name, value, message, severity)
 
+    # Delivery is OFF the evaluation path. Each `send_notification/2` is up to two 10-second
+    # HTTP attempts, run sequentially per channel, in whatever process is evaluating — so one
+    # webhook endpoint that accepts connections and never answers would hold the evaluator for
+    # ~20 s per channel, delaying every OTHER host's transition behind it. Fanning out under
+    # the supervisor bounds that to the tasks themselves.
+    #
+    # `start_child` and not `async_nolink`: nobody awaits the result, and a task nobody awaits
+    # must not leave a reply in the caller's mailbox for its catch-all clause to discard.
     rule.id
     |> Alerts.list_enabled_channels_for_rule()
-    |> Enum.each(&Notifier.send_notification(&1, payload))
+    |> Enum.each(fn channel ->
+      Task.Supervisor.start_child(Termelix.TaskSupervisor, fn ->
+        Notifier.send_notification(channel, payload)
+      end)
+    end)
 
     :ok
   rescue

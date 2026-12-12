@@ -8,6 +8,7 @@
 # anyway, and _build + deps dominate the context size.
 _build
 deps
+tmp
 cover
 doc
 *.ez
@@ -35,6 +36,9 @@ priv/tmp
 **/node_modules
 frontend/dist
 frontend/db
+frontend/data
+frontend/.env
+frontend/.env.*
 frontend/*.db*
 frontend/release
 frontend/coverage

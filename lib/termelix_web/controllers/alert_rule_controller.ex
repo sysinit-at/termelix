@@ -18,6 +18,12 @@ defmodule TermelixWeb.AlertRuleController do
   @valid_triggers ~w(host_offline host_online cpu_threshold memory_threshold disk_threshold
                      health_check_failure health_check_recovery user_login)
 
+  # A caller-supplied `channels` array drives one owner-scoped query per id downstream
+  # (`Alerts.replace_rule_channels/3`); without a cap here, an unauthenticated-by-role but
+  # otherwise ordinary user can hand this endpoint hundreds of thousands of ids and starve
+  # the connection pool for everyone. `Alerts` caps defensively too, but the 400 belongs here.
+  @max_channels 50
+
   # GET /alert-rules
   def index(conn, _params) do
     user_id = conn.assigns.current_user_id
@@ -37,9 +43,8 @@ defmodule TermelixWeb.AlertRuleController do
     with {:ok, name} <- require_name(params["name"]),
          {:ok, trigger} <- require_trigger(params["triggerType"]),
          :ok <- validate_threshold_value(params["thresholdValue"]),
-         :ok <- validate_duration(params["thresholdDurationSeconds"]) do
-      channels = params["channels"] || []
-
+         :ok <- validate_duration(params["thresholdDurationSeconds"]),
+         {:ok, channels} <- validate_channels(params["channels"]) do
       try do
         {:ok, rule, _linked} =
           Alerts.create_alert_rule(%{
@@ -70,7 +75,8 @@ defmodule TermelixWeb.AlertRuleController do
 
     with {:ok, rule_id} <- parse_id(id),
          %{} = _existing <- Alerts.find_alert_rule_for_user(rule_id, user_id),
-         :ok <- validate_trigger_update(params["triggerType"]) do
+         :ok <- validate_trigger_update(params["triggerType"]),
+         :ok <- validate_channels_update(params) do
       try do
         case Alerts.update_alert_rule(rule_id, user_id, rule_changes(params)) do
           {:ok, rule, channel_ids} -> json(conn, Alerts.rule_json(rule, channel_ids))
@@ -83,6 +89,7 @@ defmodule TermelixWeb.AlertRuleController do
       nil -> error(conn, 404, "Alert rule not found")
       {:error, :invalid_id} -> error(conn, 404, "Alert rule not found")
       {:error, :invalid_trigger} -> error(conn, 400, "Invalid triggerType")
+      {:error, message} -> error(conn, 400, message)
     end
   end
 
@@ -155,6 +162,34 @@ defmodule TermelixWeb.AlertRuleController do
   end
 
   defp validate_duration(_), do: :ok
+
+  defp validate_channels(nil), do: {:ok, []}
+
+  defp validate_channels(list) when is_list(list) do
+    cond do
+      length(list) > @max_channels ->
+        {:error, "channels must include at most #{@max_channels} ids"}
+
+      not Enum.all?(list, &is_integer/1) ->
+        {:error, "channels must be a list of integer ids"}
+
+      true ->
+        {:ok, list}
+    end
+  end
+
+  defp validate_channels(_), do: {:error, "channels must be a list of integer ids"}
+
+  # `channels` is optional on update (its absence keeps the existing links, an explicit
+  # `null` clears them — see `transform_value/2`), so only a present, non-null value needs
+  # validating.
+  defp validate_channels_update(params) do
+    case Map.fetch(params, "channels") do
+      :error -> :ok
+      {:ok, nil} -> :ok
+      {:ok, value} -> with {:ok, _} <- validate_channels(value), do: :ok
+    end
+  end
 
   # --- shared -----------------------------------------------------------------
 

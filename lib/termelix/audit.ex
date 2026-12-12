@@ -114,6 +114,32 @@ defmodule Termelix.Audit do
     %{logs: logs, total: Repo.aggregate(base, :count, :id)}
   end
 
+  @doc """
+  One actor's audit rows, newest first: rows of `user_id` written under `username` (an agent key
+  writes as `"key:<prefix>"`). `opts[:limit]` caps the page and `opts[:before_id]` continues it
+  below that row id. Ordered by the autoincrement id, which is insertion order, so the cursor is
+  stable while new rows arrive. Backs `Termelix.Agent.history/2`.
+  """
+  @spec list_for_actor(String.t(), String.t(), keyword()) :: [AuditLog.t()]
+  def list_for_actor(user_id, username, opts) do
+    limit = Keyword.fetch!(opts, :limit)
+
+    query =
+      from(a in AuditLog,
+        where: a.userId == ^user_id and a.username == ^username,
+        order_by: [desc: a.id],
+        limit: ^limit
+      )
+
+    query =
+      case Keyword.get(opts, :before_id) do
+        id when is_integer(id) -> from(a in query, where: a.id < ^id)
+        _none -> query
+      end
+
+    Repo.all(query)
+  end
+
   @doc "Distinct `action` values, ascending — populates the audit-page filter dropdown."
   @spec list_distinct_actions() :: [String.t()]
   def list_distinct_actions do

@@ -77,8 +77,10 @@ defmodule TermelixWeb.OpenTabController do
     if missing?(params["id"]) or missing?(params["tabType"]) or missing?(params["label"]) do
       error(conn, 400, "id, tabType, and label are required")
     else
-      OpenTabs.upsert_for_user(conn.assigns.current_user_id, params)
-      json(conn, %{success: true})
+      case OpenTabs.upsert_for_user(conn.assigns.current_user_id, params) do
+        :ok -> json(conn, %{success: true})
+        {:error, :foreign_id} -> error(conn, 409, "Tab id already in use")
+      end
     end
   end
 

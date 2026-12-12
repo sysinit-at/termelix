@@ -8,6 +8,7 @@ defmodule Termelix.Metrics do
   low-value for the SRE/sysadmin audience.
   """
   alias Termelix.Hosts
+  alias Termelix.SSH.ConnectOpts
 
   @ping_timeout 5_000
 
@@ -51,7 +52,7 @@ defmodule Termelix.Metrics do
   defp tcp_ping(nil, _port), do: false
 
   defp tcp_ping(ip, port) do
-    host = ip |> strip_brackets() |> String.to_charlist()
+    host = ConnectOpts.dial_host(ip)
 
     case :gen_tcp.connect(host, port, [:binary, active: false], @ping_timeout) do
       {:ok, socket} ->
@@ -62,6 +63,4 @@ defmodule Termelix.Metrics do
         false
     end
   end
-
-  defp strip_brackets(ip), do: String.trim(ip, "[") |> String.trim("]")
 end

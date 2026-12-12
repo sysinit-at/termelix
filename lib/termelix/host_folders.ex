@@ -72,14 +72,17 @@ defmodule Termelix.HostFolders do
   def rename_folder(user_id, old_name, new_name) do
     now = iso_now()
     old_prefix = old_name <> " / "
-    child_like = old_prefix <> "%"
+    child_like = like_prefix(old_prefix) <> "%"
     new_prefix = new_name <> " / "
     # substr/2 is 1-indexed; start just past the "oldName / " prefix.
     offset = String.length(old_prefix) + 1
 
     {updated_hosts, _} =
       from(h in Host,
-        where: h.userId == ^user_id and (h.folder == ^old_name or like(h.folder, ^child_like)),
+        where:
+          h.userId == ^user_id and
+            (h.folder == ^old_name or
+               fragment("? LIKE ? ESCAPE '\\'", h.folder, ^child_like)),
         update: [
           set: [
             folder:
@@ -100,7 +103,10 @@ defmodule Termelix.HostFolders do
 
     {updated_credentials, _} =
       from(c in SshCredential,
-        where: c.userId == ^user_id and (c.folder == ^old_name or like(c.folder, ^child_like)),
+        where:
+          c.userId == ^user_id and
+            (c.folder == ^old_name or
+               fragment("? LIKE ? ESCAPE '\\'", c.folder, ^child_like)),
         update: [
           set: [
             folder:
@@ -120,7 +126,9 @@ defmodule Termelix.HostFolders do
       |> Repo.update_all([])
 
     from(f in SshFolder,
-      where: f.userId == ^user_id and (f.name == ^old_name or like(f.name, ^child_like)),
+      where:
+        f.userId == ^user_id and
+          (f.name == ^old_name or fragment("? LIKE ? ESCAPE '\\'", f.name, ^child_like)),
       update: [
         set: [
           name:
@@ -149,18 +157,22 @@ defmodule Termelix.HostFolders do
   """
   @spec delete_folder_hosts(String.t(), String.t()) :: non_neg_integer()
   def delete_folder_hosts(user_id, folder_name) do
-    child_like = folder_name <> " / %"
+    child_like = like_prefix(folder_name <> " / ") <> "%"
 
     {count, _} =
       Repo.delete_all(
         from h in Host,
           where:
-            h.userId == ^user_id and (h.folder == ^folder_name or like(h.folder, ^child_like))
+            h.userId == ^user_id and
+              (h.folder == ^folder_name or
+                 fragment("? LIKE ? ESCAPE '\\'", h.folder, ^child_like))
       )
 
     Repo.delete_all(
       from f in SshFolder,
-        where: f.userId == ^user_id and (f.name == ^folder_name or like(f.name, ^child_like))
+        where:
+          f.userId == ^user_id and
+            (f.name == ^folder_name or fragment("? LIKE ? ESCAPE '\\'", f.name, ^child_like))
     )
 
     count
@@ -170,6 +182,17 @@ defmodule Termelix.HostFolders do
 
   defp find_folder(user_id, name) do
     Repo.one(from f in SshFolder, where: f.userId == ^user_id and f.name == ^name, limit: 1)
+  end
+
+  # Escapes a LIKE pattern's special characters (`\`, `%`, `_`) so it matches only the literal
+  # string it was built from. The backslash must be escaped first — escaping it after `%`/`_`
+  # would double-escape the backslashes those substitutions just introduced.
+  @spec like_prefix(String.t()) :: String.t()
+  defp like_prefix(literal) do
+    literal
+    |> String.replace("\\", "\\\\")
+    |> String.replace("%", "\\%")
+    |> String.replace("_", "\\_")
   end
 
   defp put_if_present(changes, params, key) do

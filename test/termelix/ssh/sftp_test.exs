@@ -89,6 +89,43 @@ defmodule Termelix.SSH.SftpTest do
       assert :sys.get_state(conn_pid).conn == ssh_conn
     end
 
+    test "a channel-open failure on a pooled conn evicts it instead of just degrading",
+         ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      File.write!(Path.join(work, "one.txt"), "1")
+
+      assert {:ok, _} = Sftp.list_directory(id, user.id, work)
+      key = pool_key(ctx)
+      conn_pid = Pool.lookup(key)
+      assert is_pid(conn_pid)
+
+      # Simulate a half-open pooled connection — the case nothing else notices, since the
+      # data plane sets no keepalive: swap the Conn's underlying `:ssh` handle for a pid
+      # nothing is listening on, without touching the Conn genserver's own monitor (that is
+      # what makes this "half-open" rather than the already-covered "cleanly closed" case).
+      dead = spawn(fn -> :ok end)
+      dead_ref = Process.monitor(dead)
+      assert_receive {:DOWN, ^dead_ref, :process, ^dead, _}
+      :sys.replace_state(conn_pid, fn state -> %{state | conn: dead} end)
+
+      # Monitor before triggering the eviction — monitoring an already-dead pid delivers
+      # `:noproc` instead of the real exit reason, which would defeat this assertion.
+      conn_ref = Process.monitor(conn_pid)
+
+      # The operation itself still succeeds — degraded to a dedicated connection for this
+      # one call — but the stale pooled conn must not be left behind for the next caller to
+      # pay a full channel-open timeout against.
+      assert {:ok, _} = Sftp.list_directory(id, user.id, work)
+
+      assert_receive {:DOWN, ^conn_ref, :process, ^conn_pid, :normal}, 2_000
+
+      # The next operation re-populates the pool with a fresh Conn.
+      assert {:ok, _} = Sftp.list_directory(id, user.id, work)
+      new_pid = Pool.lookup(key)
+      assert is_pid(new_pid)
+      assert new_pid != conn_pid
+    end
+
     test "a connection with an open download does not idle-expire, then expires once released",
          ctx do
       %{host_id: id, user: user, work: work} = ctx
@@ -156,6 +193,31 @@ defmodule Termelix.SSH.SftpTest do
       assert File.read!(path) == content
 
       assert {:ok, %{content: ^content, path: ^path, encoding: "utf8"}} =
+               Sftp.read_file(id, user.id, path)
+    end
+
+    test "literal text that happens to be canonical base64 is sniffed and decoded by default",
+         ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      path = Path.join(work, "sniffed.txt")
+      # "hello" — canonical (no discarded padding bits), so the sniff heuristic decodes it.
+      canonical_b64 = "aGVsbG8="
+
+      assert {:ok, _} = Sftp.write_file(id, user.id, path, canonical_b64)
+      assert File.read!(path) == "hello"
+    end
+
+    test "an explicit utf8 encoding writes canonical-base64-looking text literally", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      path = Path.join(work, "literal.txt")
+      canonical_b64 = "aGVsbG8="
+
+      assert {:ok, _} = Sftp.write_file(id, user.id, path, canonical_b64, "utf8")
+
+      # The sniff heuristic did NOT fire — the bytes on disk are the literal text.
+      assert File.read!(path) == canonical_b64
+
+      assert {:ok, %{content: ^canonical_b64, encoding: "utf8"}} =
                Sftp.read_file(id, user.id, path)
     end
 
@@ -266,6 +328,48 @@ defmodule Termelix.SSH.SftpTest do
     end
   end
 
+  describe "non-UTF-8 name decoding (Sftp.decode_entry_names/1)" do
+    test "repairs a name ssh_xfer could not decode, instead of crashing the listing" do
+      # What `ssh_xfer:decode_names/3` hands back for a name a remote host sent in a
+      # non-UTF-8 encoding: the `unicode:characters_to_list/1` error tuple, not a charlist.
+      # The old `List.to_string/1` raised on this and 500-ed the whole directory listing for
+      # one bad name.
+      names = [~c".", ~c"..", {:error, ~c"ab", <<0xFF>>}, ~c"ok.txt"]
+
+      assert Sftp.decode_entry_names(names) == [
+               "ab\u{FFFD}",
+               "ok.txt"
+             ]
+    end
+
+    test "repairs a raw charlist carrying a codepoint outside the valid Unicode range" do
+      names = [~c"la" ++ [0xFFFFFFFF] ++ ~c"tin"]
+
+      assert Sftp.decode_entry_names(names) == ["la\u{FFFD}tin"]
+    end
+  end
+
+  describe "listing entry cap (Sftp.cap_entries/1)" do
+    test "a synthetic listing larger than the cap is truncated, the rest is left alone" do
+      # 20_000 is the current @max_list_entries; exercised via a synthetic list rather than
+      # creating tens of thousands of files against the live test daemon (list_dir/lstat
+      # round-trips per entry would make that test itself slow).
+      too_many = Enum.map(1..20_001, &"file_#{&1}")
+
+      assert {capped, true} = Sftp.cap_entries(too_many)
+      assert length(capped) == 20_000
+      # The cap keeps `list_dir` order — the first N names, not an arbitrary subset.
+      assert capped == Enum.take(too_many, 20_000)
+    end
+
+    test "a listing at or under the cap is returned whole, untruncated" do
+      exactly_at_cap = Enum.map(1..20_000, &"file_#{&1}")
+
+      assert {^exactly_at_cap, false} = Sftp.cap_entries(exactly_at_cap)
+      assert {[], false} = Sftp.cap_entries([])
+    end
+  end
+
   describe "FileManagerController actions" do
     test "list_files returns files + path JSON", ctx do
       %{user: user, sid: sid, work: work} = ctx
@@ -279,6 +383,21 @@ defmodule Termelix.SSH.SftpTest do
 
       assert resp["path"] == work
       assert Enum.any?(resp["files"], &(&1["name"] == "one.txt"))
+    end
+
+    test "listFiles with a non-string path (path[]=x) is a 400, not a 500", ctx do
+      %{user: user, sid: sid} = ctx
+
+      # `?path[]=x` decodes to `%{"path" => ["x"]}` — a list, not the binary every other
+      # action's `require_string/3` already rejects with a 400. Before `optional_string/4`
+      # this reached `String.to_charlist/1` inside `Sftp.list_directory/3` and raised.
+      resp =
+        user
+        |> user_conn()
+        |> FileManagerController.list_files(%{"sessionId" => sid, "path" => ["x"]})
+        |> json_response(400)
+
+      assert resp["error"] == "File path is required"
     end
 
     test "write_file then read_file round-trips through the controller", ctx do
@@ -306,6 +425,26 @@ defmodule Termelix.SSH.SftpTest do
 
       assert read["content"] == "controller body"
       assert read["encoding"] == "utf8"
+    end
+
+    test "writeFile forwards an explicit encoding, overriding the base64 sniff", ctx do
+      %{user: user, sid: sid, work: work} = ctx
+      path = Path.join(work, "ctrl_literal.txt")
+      canonical_b64 = "aGVsbG8="
+
+      write =
+        user
+        |> user_conn()
+        |> FileManagerController.write_file(%{
+          "sessionId" => sid,
+          "path" => path,
+          "content" => canonical_b64,
+          "encoding" => "utf8"
+        })
+        |> json_response(200)
+
+      assert write["message"] == "File written successfully"
+      assert File.read!(path) == canonical_b64
     end
 
     test "read_file on a missing file is 404 with fileNotFound", ctx do
@@ -354,6 +493,81 @@ defmodule Termelix.SSH.SftpTest do
         |> json_response(400)
 
       assert resp["error"] == "SSH connection not established"
+    end
+  end
+
+  describe "resolve_path (GET /ssh/file_manager/ssh/resolvePath)" do
+    # `ssh_sftpd` starts a session in the daemon's working directory, which is this VM's cwd:
+    # that is the "home" an SFTP `realpath(".")` reports.
+    test "the home forms resolve to the login directory", %{host_id: id, user: user} do
+      home = File.cwd!()
+
+      for path <- ["", ".", "~", " ~ ", "$HOME", "${HOME}"] do
+        assert {:ok, %{resolvedPath: ^home}} = Sftp.resolve_path(id, user.id, path)
+      end
+    end
+
+    test "~/x and $HOME/x expand under home without needing to exist", %{host_id: id, user: user} do
+      expected = Path.join(File.cwd!(), "not-there-yet/sub")
+
+      for path <- ["~/not-there-yet/sub", "$HOME/not-there-yet/sub", "~//not-there-yet/sub"] do
+        assert {:ok, %{resolvedPath: ^expected}} = Sftp.resolve_path(id, user.id, path)
+      end
+    end
+
+    test "an absolute path resolves through realpath", %{host_id: id, user: user, work: work} do
+      File.mkdir_p!(Path.join(work, "a"))
+      dotted = Path.join(work, "a/../a")
+
+      assert {:ok, %{resolvedPath: resolved}} = Sftp.resolve_path(id, user.id, dotted)
+      # `realpath` also follows symlinks (macOS `/var` is `/private/var`), so compare the tail.
+      refute resolved =~ ".."
+      assert String.ends_with?(resolved, Path.join(Path.basename(work), "a"))
+    end
+
+    test "other variables are refused with an actionable 400", %{user: user, sid: sid} do
+      resp =
+        user
+        |> user_conn()
+        |> FileManagerController.resolve_path(%{"sessionId" => sid, "path" => "$PWD/x"})
+        |> json_response(400)
+
+      assert resp["error"] =~ "Only ~ and $HOME"
+    end
+
+    test "the route answers resolvedPath for the owner", %{sid: sid} do
+      %{"jwt" => %{value: token}} =
+        post(build_conn(), "/users/login", %{username: "alice", password: @password}).resp_cookies
+
+      resp =
+        build_conn()
+        |> put_req_header("authorization", "Bearer #{token}")
+        |> get("/ssh/file_manager/ssh/resolvePath?sessionId=#{sid}&path=~")
+        |> json_response(200)
+
+      assert resp == %{"resolvedPath" => File.cwd!()}
+    end
+
+    test "another user's host is refused like every file manager route", %{sid: sid} do
+      {_token, mallory} = register_and_login("mallory", @password)
+
+      resp =
+        mallory
+        |> user_conn()
+        |> FileManagerController.resolve_path(%{"sessionId" => sid, "path" => "~"})
+        |> json_response(400)
+
+      assert resp["error"] == "SSH connection not established"
+    end
+
+    test "a missing session is a 400", %{user: user} do
+      resp =
+        user
+        |> user_conn()
+        |> FileManagerController.resolve_path(%{"path" => "~"})
+        |> json_response(400)
+
+      assert resp["error"] == "Session ID is required"
     end
   end
 

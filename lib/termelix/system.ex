@@ -21,8 +21,8 @@ defmodule Termelix.System do
 
   @github_api_base "https://api.github.com"
   @github_raw_base "https://raw.githubusercontent.com"
-  @repo_owner "Termelix-SSH"
-  @repo_name "Termelix"
+  @repo_owner "sysinit-at"
+  @repo_name "termelix"
   @alerts_repo "Termelix-SSH/Docs"
   @alerts_file "main/termelix-alerts.json"
   @timeout 5_000

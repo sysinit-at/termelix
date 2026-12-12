@@ -65,6 +65,17 @@ defmodule Termelix.Schema.Host do
     # This is deliberately NOT `enableTmuxMonitor`, which means "poll this host for the monitor
     # view" — reusing it would change shell startup for every install running the monitor.
     field :enableTmuxShell, :boolean, source: :enable_tmux_shell
+    # Feature 4: whether a write/wait agent verb on this host needs out-of-band human approval.
+    # **Tri-state, no default** — the column is NULL for every existing and newly created row
+    # (migration 20260821040000):
+    #
+    #   * `nil`   — not decided: fall back to the global `Settings.web_approval_default_on?`.
+    #   * `true`  — always require web approval here.
+    #   * `false` — never require it, even where the global default is on.
+    #
+    # `default: false` would be wrong: it would decide the policy for every host a human never
+    # touched, indistinguishable from a deliberate opt-out. Modelled on `enableTmuxShell` above.
+    field :requireWebApproval, :boolean, source: :require_web_approval
     field :showTerminalInSidebar, :boolean, source: :show_terminal_in_sidebar
     field :showFileManagerInSidebar, :boolean, source: :show_file_manager_in_sidebar
     field :showTunnelInSidebar, :boolean, source: :show_tunnel_in_sidebar
@@ -74,6 +85,10 @@ defmodule Termelix.Schema.Host do
     field :terminalConfig, :string, source: :terminal_config
     field :quickActions, :string, source: :quick_actions
     field :notes, :string
+    # The host's look in the sidebar and tabs, like a folder's: a `#rrggbb` color and an icon name
+    # (`icon_format/0`). See `TermelixWeb.HostParams.put_look_fields/2` for how writes treat them.
+    field :color, :string
+    field :icon, :string
     field :enableSsh, :boolean, source: :enable_ssh
     field :sshPort, :integer, source: :ssh_port
     field :useSocks5, :boolean, source: :use_socks5
@@ -82,6 +97,9 @@ defmodule Termelix.Schema.Host do
     field :socks5Username, :string, source: :socks5_username
     field :socks5Password, :string, source: :socks5_password
     field :socks5ProxyChain, :string, source: :socks5_proxy_chain
+    # The chain's node passwords, a field-encrypted JSON array aligned with `socks5ProxyChain`.
+    # See `Termelix.Hosts.ProxyChain`.
+    field :socks5ProxyChainSecrets, :string, source: :socks5_proxy_chain_secrets
     field :macAddress, :string, source: :mac_address
     field :wolBroadcastAddress, :string, source: :wol_broadcast_address
     field :portKnockSequence, :string, source: :port_knock_sequence
@@ -111,7 +129,15 @@ defmodule Termelix.Schema.Host do
     |> validate_required([:userId, :ip, :port, :authType])
     |> validate_nonblank(:ip)
     |> validate_number(:port, greater_than: 0, less_than_or_equal_to: 65_535)
+    |> validate_format(:color, color_format())
+    |> validate_format(:icon, icon_format())
   end
+
+  @doc "A host color: `#` and six hex digits (upstream's `HOST_COLOR`)."
+  def color_format, do: ~r/\A#[0-9a-fA-F]{6}\z/
+
+  @doc "A host icon name: 1 to 64 lowercase letters, digits or dashes (upstream's `HOST_ICON`)."
+  def icon_format, do: ~r/\A[a-z0-9-]{1,64}\z/
 
   # With `empty_values: []`, validate_required no longer treats "" as missing (Ecto 3.14
   # semantics), so blank-ness is enforced explicitly where the routes require it.

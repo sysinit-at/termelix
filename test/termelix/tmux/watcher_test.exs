@@ -228,12 +228,23 @@ defmodule Termelix.Tmux.WatcherTest do
     end
   end
 
+  # Revocation closes the user's pooled SSH connections. Revoking while the watcher's first tick
+  # is still dialling kills the connection's connector in the middle of its host-key pin query
+  # (`ConnectOpts.build/1` reads the pin from the database). Under the SQL sandbox a client that
+  # dies mid-query disconnects the shared connection and stops its owner, so the TEST process
+  # then failed with `DBConnection.OwnershipError` (about 7 runs in 20). `init/1` runs the first
+  # tick in `handle_continue/2`, before any message, so a `:sys.get_state/1` returns only after
+  # that tick: the dial has failed against the closed port and the connection sits idle in its
+  # cool-down, with no query in flight.
+  defp settle(pid), do: _ = :sys.get_state(pid)
+
   describe "revocation" do
     test "stops a user's watchers — they hold credentials and dial on a timer", %{
       user: user,
       host: host
     } do
       {:ok, pid} = Watcher.ensure_started(user.id, host.id)
+      settle(pid)
       ref = Process.monitor(pid)
 
       assert %{watchers: 1} = Termelix.Revocation.revoke_user(user.id, :test)
@@ -259,6 +270,8 @@ defmodule Termelix.Tmux.WatcherTest do
 
       {:ok, pid_a} = Watcher.ensure_started(a.id, host_a.id)
       {:ok, pid_b} = Watcher.ensure_started(b.id, host_b.id)
+      settle(pid_a)
+      settle(pid_b)
 
       Termelix.Revocation.revoke_user(a.id, :test)
 
@@ -280,6 +293,211 @@ defmodule Termelix.Tmux.WatcherTest do
       password: "secret",
       enableTmuxMonitor: true
     })
+  end
+
+  # `snapshot/2` promises the last observation "without touching SSH". It was a call into the
+  # watcher, and the watcher runs its SSH poll inside its own callback, so a read during a slow
+  # poll waited 5 s and then answered `:miss`. Every caller then fell back to a live exec against
+  # the same slow host, or (PromptQueue) refused the prompt as "not an agent pane".
+  describe "a snapshot read while a poll is stuck in SSH" do
+    setup do
+      {:ok, user, _} = Accounts.register_user("wg-#{unique()}", "password-123-abc")
+      test_pid = self()
+      gate = {__MODULE__, :gate, unique()}
+      :persistent_term.put(gate, :open)
+      {port, daemon} = fake_tmux_host(&gated_overview(&1, gate, test_pid))
+
+      on_exit(fn ->
+        :persistent_term.erase(gate)
+        :ssh.stop_daemon(daemon)
+      end)
+
+      {:ok, host} =
+        Hosts.create_host(user.id, %{
+          name: "gated",
+          ip: "127.0.0.1",
+          port: port,
+          username: "tester",
+          authType: "password",
+          password: "secret",
+          enableTmuxMonitor: true
+        })
+
+      on_exit(fn -> Watcher.stop(user.id, host.id) end)
+      %{user: user, host: host, gate: gate}
+    end
+
+    test "answers from the last observation instead of waiting behind the poll", ctx do
+      Phoenix.PubSub.subscribe(Termelix.PubSub, Watcher.user_topic(ctx.user.id))
+      {:ok, _pid} = Watcher.ensure_started(ctx.user.id, ctx.host.id)
+      assert_receive {:tmux_state, _id, _first}, 10_000
+
+      # Hold the next poll inside its SSH exec, on the real path: watcher -> Tmux.overview ->
+      # pooled connection -> exec channel -> this daemon.
+      :persistent_term.put(ctx.gate, :closed)
+      Watcher.poll_now(ctx.user.id, ctx.host.id)
+      assert_receive {:exec_blocked, exec_pid}, 10_000
+
+      {elapsed_us, result} = :timer.tc(fn -> Watcher.snapshot(ctx.user.id, ctx.host.id) end)
+      :persistent_term.put(ctx.gate, :open)
+      send(exec_pid, :release)
+
+      assert {:ok, %{sessions: [_ | _], age_ms: age}} = result,
+             "snapshot/2 answered #{inspect(result)} after #{div(elapsed_us, 1000)} ms"
+
+      assert is_integer(age) and age >= 0
+      assert elapsed_us < 1_000_000, "snapshot/2 took #{div(elapsed_us, 1000)} ms"
+    end
+
+    test "the cached observation goes away with its watcher", ctx do
+      Phoenix.PubSub.subscribe(Termelix.PubSub, Watcher.user_topic(ctx.user.id))
+      {:ok, pid} = Watcher.ensure_started(ctx.user.id, ctx.host.id)
+      assert_receive {:tmux_state, _id, _first}, 10_000
+      assert {:ok, _} = Watcher.snapshot(ctx.user.id, ctx.host.id)
+
+      # Killed, so `terminate/2` does not run: the read must not serve the dead watcher's row,
+      # and the sweep must remove it (it holds screen tails).
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+
+      assert Watcher.snapshot(ctx.user.id, ctx.host.id) == :miss
+      Watcher.sweep_expired()
+      assert :ets.lookup(:termelix_tmux_snapshots, {ctx.user.id, ctx.host.id}) == []
+    end
+
+    # The inbox consumer answers a `:tmux_transition` with `snapshot/2`. The row must already
+    # hold the observation that was published, so the watcher mirrors before it publishes. This
+    # pins the property; it does not reproduce the race, which is microseconds wide and passed
+    # here 4 of 4 times against the old publish-then-mirror order. The order in `record/2` is
+    # what guarantees it.
+    test "a subscriber that reads on a published change gets that observation", ctx do
+      Phoenix.PubSub.subscribe(Termelix.PubSub, Watcher.user_topic(ctx.user.id))
+      {:ok, _pid} = Watcher.ensure_started(ctx.user.id, ctx.host.id)
+      assert_receive {:tmux_state, _id, first}, 10_000
+
+      # %1 answers its prompt, so the next poll changes a verdict and publishes.
+      :persistent_term.put({ctx.gate, :variant}, :answered)
+      on_exit(fn -> :persistent_term.erase({ctx.gate, :variant}) end)
+      Watcher.poll_now(ctx.user.id, ctx.host.id)
+      assert_receive {:tmux_state, _id, second}, 10_000
+
+      # Compared by content, not by `observed_at`: two local polls can finish in the same
+      # millisecond, and an equal timestamp then proves nothing either way.
+      assert pane_activity(first, "%1") == :awaiting_input
+      refute pane_activity(second, "%1") == :awaiting_input
+
+      assert {:ok, read} = Watcher.snapshot(ctx.user.id, ctx.host.id)
+      assert pane_activity(read, "%1") == pane_activity(second, "%1")
+      assert read.observed_at == second.observed_at
+    end
+
+    test "a polite stop removes the cached observation at once", ctx do
+      Phoenix.PubSub.subscribe(Termelix.PubSub, Watcher.user_topic(ctx.user.id))
+      {:ok, _pid} = Watcher.ensure_started(ctx.user.id, ctx.host.id)
+      assert_receive {:tmux_state, _id, _first}, 10_000
+
+      :ok = Watcher.stop(ctx.user.id, ctx.host.id)
+      assert :ets.lookup(:termelix_tmux_snapshots, {ctx.user.id, ctx.host.id}) == []
+    end
+  end
+
+  # Revocation stops the watchers before it deactivates the API keys. A watcher inside a slow
+  # poll answers a stop only after the poll, so each stop can take its whole timeout; one at a
+  # time, a user with N stuck watchers kept working keys for N timeouts.
+  describe "revoking a user whose watchers are all stuck in SSH" do
+    setup do
+      {:ok, user, _} = Accounts.register_user("wr-#{unique()}", "password-123-abc")
+      test_pid = self()
+      gate = {__MODULE__, :gate, unique()}
+      :persistent_term.put(gate, :open)
+      {port, daemon} = fake_tmux_host(&gated_overview(&1, gate, test_pid))
+      Application.put_env(:termelix, :tmux_watcher_stop_timeout_ms, 500)
+
+      on_exit(fn ->
+        Application.delete_env(:termelix, :tmux_watcher_stop_timeout_ms)
+        :persistent_term.erase(gate)
+        :ssh.stop_daemon(daemon)
+      end)
+
+      hosts =
+        for n <- 1..3 do
+          {:ok, host} =
+            Hosts.create_host(user.id, %{
+              name: "stuck-#{n}",
+              ip: "127.0.0.1",
+              port: port,
+              username: "tester",
+              authType: "password",
+              password: "secret",
+              enableTmuxMonitor: true
+            })
+
+          host
+        end
+
+      on_exit(fn -> Enum.each(hosts, &Watcher.stop(user.id, &1.id)) end)
+      %{user: user, hosts: hosts, gate: gate}
+    end
+
+    test "costs one stop timeout, not one per watcher", ctx do
+      Phoenix.PubSub.subscribe(Termelix.PubSub, Watcher.user_topic(ctx.user.id))
+
+      watchers =
+        for host <- ctx.hosts do
+          {:ok, pid} = Watcher.ensure_started(ctx.user.id, host.id)
+          host_id = host.id
+          assert_receive {:tmux_state, ^host_id, _first}, 10_000
+          pid
+        end
+
+      :persistent_term.put(ctx.gate, :closed)
+      Enum.each(ctx.hosts, &Watcher.poll_now(ctx.user.id, &1.id))
+
+      exec_pids =
+        for _ <- ctx.hosts do
+          assert_receive {:exec_blocked, pid}, 10_000
+          pid
+        end
+
+      {elapsed_us, stopped} = :timer.tc(fn -> Watcher.stop_user_watchers(ctx.user.id) end)
+
+      :persistent_term.put(ctx.gate, :open)
+      Enum.each(exec_pids, &send(&1, :release))
+
+      assert stopped == 3
+      refute Enum.any?(watchers, &Process.alive?/1)
+      # Killed watchers skip `terminate/2`; their screen tails must not wait for the sweep.
+      assert :ets.match(:termelix_tmux_snapshots, {{ctx.user.id, :_}, :_, :_}) == []
+      # Three stuck watchers at 500 ms each: 1500 ms one at a time, about 500 ms together.
+      assert elapsed_us < 1_000_000, "stop_user_watchers took #{div(elapsed_us, 1000)} ms"
+    end
+  end
+
+  defp pane_activity(snapshot, pane_id) do
+    snapshot.sessions
+    |> Enum.flat_map(& &1.windows)
+    |> Enum.flat_map(& &1.panes)
+    |> Enum.find_value(&(&1.id == pane_id && &1.activity))
+  end
+
+  defp gated_overview(command, gate, test_pid) do
+    if :persistent_term.get(gate, :open) == :closed do
+      send(test_pid, {:exec_blocked, self()})
+
+      receive do
+        :release -> :ok
+      end
+    end
+
+    case {fake_overview(command), :persistent_term.get({gate, :variant}, :base)} do
+      # %1 answered its prompt: a change the watcher must publish.
+      {{:ok, text}, :answered} ->
+        {:ok, String.replace(text, "Do you want to proceed? [y/N]\n", "ok\n")}
+
+      {result, _base} ->
+        result
+    end
   end
 
   describe "the adaptive interval" do
@@ -320,7 +538,7 @@ defmodule Termelix.Tmux.WatcherTest do
 
   # The same canned overview `Termelix.TmuxTest` uses, cut down to what the watcher reads: three
   # panes, one of which has a real prompt as the last line of its screen.
-  defp fake_tmux_host do
+  defp fake_tmux_host(exec \\ &fake_overview/1) do
     {:ok, _} = Application.ensure_all_started(:ssh)
     dir = Path.join(System.tmp_dir!(), "termelix_watcher_#{unique()}")
     File.mkdir_p!(dir)
@@ -341,7 +559,7 @@ defmodule Termelix.Tmux.WatcherTest do
         system_dir: String.to_charlist(dir),
         user_passwords: [{~c"tester", ~c"secret"}],
         auth_methods: ~c"password",
-        exec: {:direct, &fake_overview/1}
+        exec: {:direct, exec}
       )
 
     on_exit(fn -> File.rm_rf(dir) end)

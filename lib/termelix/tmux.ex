@@ -41,11 +41,14 @@ defmodule Termelix.Tmux do
 
   import Ecto.Query, only: [from: 2]
 
+  require Logger
+
   alias Termelix.Hosts
   alias Termelix.Repo
   alias Termelix.SSH.Credential
   alias Termelix.SSH.Exec
   alias Termelix.Schema.TmuxSessionTag
+  alias Termelix.Utf8
 
   # Field separator in tmux `-F` format strings. Session names, pane titles and paths may
   # contain "|", and tmux rewrites control/multibyte characters in format output to "_", so a
@@ -83,17 +86,24 @@ defmodule Termelix.Tmux do
   # which outranks a plain running program, which outranks an idle shell prompt.
   @status_rank %{"waiting" => 3, "working" => 2, "running" => 1, "idle" => 0}
 
-  # Options applied on every attach/create written into an interactive PTY
-  # (`helper.ts:TMUX_OPTS`): mouse scrollback, deep history, OSC 52 clipboard sync,
-  # vi copy-mode with keep-selection-on-drag-end + Enter-to-copy, and a hint on
-  # copy-mode entry. `-q` suppresses errors on older tmux versions.
-  @tmux_attach_opts ~S(set -gq mouse on \; set -gq history-limit 50000 \; ) <>
-                      ~S(set -gq set-clipboard on \; set -gq aggressive-resize on \; ) <>
-                      ~S(set -gq mode-keys vi \; ) <>
-                      ~S(bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X stop-selection \; ) <>
-                      ~S(bind-key -T copy-mode-vi Enter send-keys -X copy-selection-and-cancel \; ) <>
-                      ~S(set-hook -g pane-mode-changed 'if -F "#{pane_in_mode}" ) <>
-                      ~S("display-message -d 2500 \"Adjust selection and press Enter to copy\""')
+  # Options applied on every attach/create written into an interactive PTY: mouse
+  # scrollback and deep history, both SESSION options set on the target session only.
+  # Termelix attaches to the user's own tmux server, so it must never change state that the
+  # user's other sessions and clients share (Chaku #641). The port of `helper.ts:TMUX_OPTS`
+  # used to `set -g` these plus `set-clipboard` (a server option), `aggressive-resize` and
+  # `mode-keys` (window options), two `copy-mode-vi` key bindings (key tables are
+  # server-wide) and a global `pane-mode-changed` hook. Those are gone, not scoped: none of
+  # them can be limited to one session, and tmux's defaults already cover what they were for
+  # (`set-clipboard external` still copies a selection to the terminal clipboard).
+  #
+  # `history-limit` only applies to panes made after it is set, so the first pane of a
+  # session that `new-session -A` creates keeps the server default.
+  #
+  # `-q` keeps an older tmux without one of these options from failing the command. It also
+  # hides a target that does not resolve, so the target must be `=<name>:` (exact session,
+  # current window): tmux 3.8 rejects a bare `=<name>` for `set-option`, and `-q` swallowed
+  # that, which silently set nothing.
+  @tmux_session_opts [{"mouse", "on"}, {"history-limit", "50000"}]
 
   # Prefix of every session name Termelix derives itself (`session_name/1`). It is what an
   # operator greps for in `tmux ls` when taking a session over from a plain `ssh host` —
@@ -216,7 +226,16 @@ defmodule Termelix.Tmux do
         if section(sections, :version) == "" do
           {:ok, %{available: false, sessions: []}}
         else
-          sessions = parse_sessions(section(sections, :sessions))
+          # The control-mode monitor session is ours, not the operator's. It exists only to
+          # give a control client something to attach to that is not one of their sessions
+          # (see `monitor_session_name/0`), and showing it in the monitor would be reporting
+          # the observer as part of what is being observed.
+          sessions =
+            sections
+            |> section(:sessions)
+            |> parse_sessions()
+            |> Enum.reject(&(&1.name == monitor_session_name()))
+
           windows = parse_windows(section(sections, :windows))
           panes = parse_panes(section(sections, :panes))
           windows = attach_panes_to_windows(windows, panes)
@@ -378,7 +397,15 @@ defmodule Termelix.Tmux do
 
     panes
     |> Enum.map(fn pane ->
-      "echo #{@marker_prefix}pane:#{pane.id}#{@marker_suffix}\n" <>
+      # `pane.id` is interpolated into the SCRIPT TEXT here, not passed as a shell variable
+      # (contrast `tails_probe/0`'s `$__tp`, which the remote shell substitutes and which is
+      # already quoted) — so unlike that one, an unescaped pane id would let anything it
+      # contains change what this line means to /bin/sh. tmux's own `%N` ids never need it, but
+      # the `-t` target right below was already escaped for exactly this reason
+      # (ARCHITECTURE_REVIEW.md defect 30); the marker echo gets the same treatment.
+      marker = shell_escape("#{@marker_prefix}pane:#{pane.id}#{@marker_suffix}")
+
+      "echo #{marker}\n" <>
         "tmux capture-pane -p -J -t #{shell_escape(pane.id)} -S -#{@search_history_lines} 2>/dev/null" <>
         " | grep -n -i -F -- #{esc_query} | head -#{@max_matches_per_pane}"
     end)
@@ -439,7 +466,9 @@ defmodule Termelix.Tmux do
     case String.split(line, ":", parts: 2) do
       [no, text] ->
         case Integer.parse(no) do
-          {n, ""} -> {n, String.slice(text, 0, 500)}
+          # Matched text is a captured screen line — the same untrusted remote bytes as a pane
+          # tail, just routed through `grep` instead.
+          {n, ""} -> {n, text |> String.slice(0, 500) |> Utf8.repair()}
           _ -> nil
         end
 
@@ -513,7 +542,7 @@ defmodule Termelix.Tmux do
   @spec attach_command(String.t()) :: String.t()
   def attach_command(session_name) do
     tmux_command(
-      "#{@tmux_attach_opts} \\; attach-session -t #{shell_escape("=" <> session_name)}"
+      "attach-session -t #{shell_escape("=" <> session_name)}" <> session_opts_args(session_name)
     ) <> " && exit"
   end
 
@@ -554,9 +583,21 @@ defmodule Termelix.Tmux do
         {:error, :unsafe_start_directory}
 
       true ->
-        args = "#{@tmux_attach_opts} \\; #{new_session_args(session_name, start_directory)}"
+        args = new_session_args(session_name, start_directory) <> session_opts_args(session_name)
         {:ok, tmux_command(args) <> " && exit"}
     end
+  end
+
+  # The standard options, appended AFTER the attach or create in the same tmux command list:
+  # the session must exist before an option can target it, and tmux still runs the rest of
+  # the list once the client attaches. `-t =<name>:` is an exact session match (see
+  # `@tmux_session_opts` for why the colon is required). Never `-g`.
+  defp session_opts_args(session_name) do
+    target = shell_escape("=" <> session_name <> ":")
+
+    Enum.map_join(@tmux_session_opts, fn {option, value} ->
+      " \\; set-option -q -t #{target} #{option} #{value}"
+    end)
   end
 
   defp new_session_args(session_name, start_directory) do
@@ -751,7 +792,13 @@ defmodule Termelix.Tmux do
     end)
     |> elem(1)
     |> Map.new(fn {pane_id, lines} ->
-      {pane_id, lines |> Enum.reverse() |> Enum.join("\n") |> String.trim_trailing()}
+      # A pane's screen tail is raw terminal output — the field most likely of all of these to
+      # carry a byte that isn't valid UTF-8 (a glyph split by capture-pane's own width, a
+      # program writing Latin-1). It feeds `Termelix.Tmux.Activity`'s prompt detection AND (via
+      # `enrich_pane/3`'s `:screenTail`) the JSON overview, so it must be repaired the same way
+      # every other remote text field here is.
+      text = lines |> Enum.reverse() |> Enum.join("\n") |> String.trim_trailing()
+      {pane_id, Utf8.repair(text)}
     end)
   end
 
@@ -831,6 +878,42 @@ defmodule Termelix.Tmux do
   @spec tmux_command(String.t()) :: String.t()
   def tmux_command(args), do: with_tmux_path("tmux #{args}")
 
+  @doc """
+  The remote session `Termelix.Tmux.ControlMode` attaches its control client to.
+
+  Its own session, never the user's: a control client is an attached client, and how tmux
+  sizes a session with one attached depends on its version and on `window-size`, so the only
+  defensible answer for a passive monitor is not to be attached to a monitored session at all
+  — then no sizing rule of any version can reach it. See `Termelix.Tmux.ControlMode`'s
+  moduledoc for what was measured. Filtered out of `overview/2` so it never reaches the UI.
+  """
+  @spec monitor_session_name() :: String.t()
+  def monitor_session_name, do: "_termelix_monitor"
+
+  @doc """
+  The command that opens a tmux control-mode client on the monitor session.
+
+  Three parts carry the whole design:
+
+    * `-C` puts tmux in control mode: one line-oriented notification per event on stdout.
+    * `new-session -A -s <monitor>` attaches to the monitor session, creating it if needed,
+      with `sleep` as its command rather than a shell — nothing interactive, nothing holding a
+      working directory, nothing to inherit a signal.
+    * `set-option destroy-unattached on` makes tmux destroy that session the moment our
+      control client detaches. A monitor that leaves a session behind on someone's production
+      host when its channel drops is a worse problem than the latency it was solving, and this
+      is the only cleanup that still works when we are the thing that died.
+  """
+  @spec control_mode_command() :: String.t()
+  def control_mode_command do
+    name = monitor_session_name()
+
+    tmux_command(
+      "-C new-session -A -s #{shell_escape(name)} -x 80 -y 24 'sleep 2147483647' " <>
+        "\\; set-option -t #{shell_escape(name)} destroy-unattached on"
+    )
+  end
+
   @doc "Prefix the common bin dirs to PATH and run `command` under `/bin/sh -c`."
   @spec with_tmux_path(String.t()) :: String.t()
   def with_tmux_path(command) do
@@ -853,15 +936,25 @@ defmodule Termelix.Tmux do
   def parse_sessions(output) do
     output
     |> nonblank_lines()
-    |> Enum.map(fn line ->
-      [name, created, activity, attached] = split_fields(line, 4)
+    |> Enum.flat_map(fn line ->
+      case parse_line(line, 4, "list-sessions") do
+        nil ->
+          []
 
-      %{
-        name: name,
-        created: to_int(created),
-        lastActivity: to_int(activity),
-        attachedClients: to_int(attached)
-      }
+        [name, created, activity, attached] ->
+          [
+            %{
+              # A session name is remote text (renamed via `tmux rename-session`, or set from
+              # whatever a script passed to `new-session -s`), never guaranteed valid UTF-8 —
+              # and Jason.encode!/1 raises on the first byte that isn't, which would 500 the
+              # overview for every host, not just the one with the odd name.
+              name: Utf8.repair(name),
+              created: to_int(created),
+              lastActivity: to_int(activity),
+              attachedClients: to_int(attached)
+            }
+          ]
+      end
     end)
   end
 
@@ -875,10 +968,22 @@ defmodule Termelix.Tmux do
     output
     |> nonblank_lines()
     |> Enum.reduce(%{}, fn line, acc ->
-      [session, index, active, name] = split_fields(line, 4)
+      case parse_line(line, 4, "list-windows") do
+        nil ->
+          acc
 
-      window = %{index: to_int(index), name: name || "", active: active == "1", panes: []}
-      Map.update(acc, session, [window], &(&1 ++ [window]))
+        [session, index, active, name] ->
+          # Window names are usually `automatic-rename`d from the foreground command's argv,
+          # which is arbitrary remote bytes — same reasoning as the session name above.
+          window = %{
+            index: to_int(index),
+            name: Utf8.repair(name) || "",
+            active: active == "1",
+            panes: []
+          }
+
+          Map.update(acc, session, [window], &(&1 ++ [window]))
+      end
     end)
   end
 
@@ -890,23 +995,31 @@ defmodule Termelix.Tmux do
   def parse_panes(output) do
     output
     |> nonblank_lines()
-    |> Enum.map(fn line ->
-      [session, window_index, id, index, pid, active, width, height, command, path, title] =
-        split_fields(line, 11)
+    |> Enum.flat_map(fn line ->
+      case parse_line(line, 11, "list-panes") do
+        nil ->
+          []
 
-      %{
-        sessionName: session,
-        windowIndex: to_int(window_index),
-        id: id,
-        index: to_int(index),
-        pid: to_int(pid),
-        active: active == "1",
-        width: to_int(width),
-        height: to_int(height),
-        command: command || "",
-        path: path || "",
-        title: title || ""
-      }
+        [session, window_index, id, index, pid, active, width, height, command, path, title] ->
+          [
+            %{
+              sessionName: session,
+              windowIndex: to_int(window_index),
+              id: id,
+              index: to_int(index),
+              pid: to_int(pid),
+              active: active == "1",
+              width: to_int(width),
+              height: to_int(height),
+              # `command` (argv[0]), `path` (cwd) and `title` (settable by the program IN the
+              # pane, e.g. an OSC escape) are all remote text with no UTF-8 guarantee — see the
+              # session-name comment above.
+              command: Utf8.repair(command) || "",
+              path: Utf8.repair(path) || "",
+              title: Utf8.repair(title) || ""
+            }
+          ]
+      end
     end)
   end
 
@@ -1049,7 +1162,9 @@ defmodule Termelix.Tmux do
                 cpu: to_float(cpu),
                 mem: to_float(mem),
                 rss: to_int(rss),
-                comm: Enum.join(comm, " ")
+                # `comm` is the process's command name/args from `ps`, remote text like every
+                # other field here — it reaches the JSON overview via `topCommand`.
+                comm: comm |> Enum.join(" ") |> Utf8.repair()
               }
             ]
           else
@@ -1374,12 +1489,35 @@ defmodule Termelix.Tmux do
     |> Enum.reject(&(&1 == ""))
   end
 
-  # Take exactly the first `n` separator-delimited fields, padding missing ones with nil —
-  # matches JS array destructuring of `line.split(SEP)` (extra fields ignored, absent fields
-  # `undefined`; the last captured field is a single segment, not the line remainder).
+  # Exactly `n` separator-delimited fields, or `:error`. Padding a short line or truncating a
+  # long one (the old behaviour) silently SHIFTS every field after the first mismatch — a
+  # session or window name containing the literal separator (tmux allows almost anything there)
+  # would land its own tail in the next column, e.g. text where a pane id belongs
+  # (ARCHITECTURE_REVIEW.md defect 32). This side does not get to assume tmux's own listing
+  # never contains the separator, so a line that does not split into exactly `n` fields is
+  # rejected outright rather than reinterpreted.
   defp split_fields(line, n) do
-    parts = String.split(line, @sep)
-    (parts ++ List.duplicate(nil, max(n - length(parts), 0))) |> Enum.take(n)
+    case String.split(line, @sep) do
+      parts when length(parts) == n -> {:ok, parts}
+      parts -> {:error, length(parts)}
+    end
+  end
+
+  # Shared by every list-* parser: split into exactly `n` fields, or log and signal "skip this
+  # line" rather than raising or silently misattributing its content.
+  defp parse_line(line, n, kind) do
+    case split_fields(line, n) do
+      {:ok, fields} ->
+        fields
+
+      {:error, got} ->
+        Logger.warning(
+          "tmux #{kind} line had #{got} fields, expected #{n} (a field likely contains the " <>
+            "separator); skipping"
+        )
+
+        nil
+    end
   end
 
   # parseInt(x, 10) || 0 — leading integer, else 0.

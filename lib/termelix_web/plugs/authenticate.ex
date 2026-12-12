@@ -66,6 +66,14 @@ defmodule TermelixWeb.Plugs.Authenticate do
   defp reject(conn, :session_expired),
     do: conn |> clear_jwt_cookie() |> send_error(401, "Session has expired", "SESSION_EXPIRED")
 
+  # Same code as any other expiry, so every client that already handles SESSION_EXPIRED signs
+  # out. `reason` lets the SPA say why.
+  defp reject(conn, :session_idle) do
+    conn
+    |> clear_jwt_cookie()
+    |> send_error(401, "Session ended after inactivity", "SESSION_EXPIRED", %{reason: "idle"})
+  end
+
   defp reject(conn, :user_not_found), do: send_error(conn, 401, "User not found")
 
   defp reject(conn, reason) when reason in [:invalid, :expired],
@@ -73,8 +81,9 @@ defmodule TermelixWeb.Plugs.Authenticate do
 
   defp reject(conn, _other), do: send_error(conn, 401, "Invalid token")
 
-  defp send_error(conn, status, message, code \\ nil) do
+  defp send_error(conn, status, message, code \\ nil, extra \\ %{}) do
     body = if code, do: %{error: message, code: code}, else: %{error: message}
+    body = Map.merge(body, extra)
 
     conn
     |> put_resp_content_type("application/json")

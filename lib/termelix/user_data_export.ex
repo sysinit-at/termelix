@@ -196,7 +196,7 @@ defmodule Termelix.UserDataExport do
   # layer rather than the first. It is here because this function's contract is "every field", and
   # the next plain column to acquire a secret would arrive in exports with nobody having decided
   # that it should.
-  @blob_fields ~w(terminalConfig statsConfig)a
+  @blob_fields ~w(terminalConfig statsConfig socks5ProxyChain)a
   @blob_secret_keys ~w(sudoPassword password keyPassword)
 
   defp to_map(struct) do

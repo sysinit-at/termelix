@@ -23,7 +23,7 @@ config :termelix, TermelixWeb.Endpoint,
   check_origin: false,
   code_reloader: true,
   debug_errors: true,
-  secret_key_base: "cIlfkReACPs9FhVkFVvXwmtHbq50RCxqIUkaCvaYNWorIanDnQUu4eHwgg1ECE+d",
+  secret_key_base: String.duplicate("local-dev-only-", 6),
   watchers: []
 
 # ## SSL Support

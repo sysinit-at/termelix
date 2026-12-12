@@ -14,10 +14,9 @@ defmodule TermelixWeb.TotpController do
 
   import Plug.Conn
   import TermelixWeb.AuthHelpers
+  import TermelixWeb.ControllerHelpers, only: [auth_session_id: 1, error: 3, error: 4]
 
-  alias Termelix.{Accounts, RateLimiter, Totp}
-
-  @day 86_400
+  alias Termelix.{Accounts, RateLimiter, Sessions, Totp}
 
   # POST /users/totp/setup
   def setup(conn, _params) do
@@ -31,37 +30,120 @@ defmodule TermelixWeb.TotpController do
   end
 
   # POST /users/totp/enable
+  #
+  # `password` is the step-up: without it, a stolen session cookie was enough to enable 2FA
+  # with a secret only an attacker holds, durably locking the real owner out (`Totp.enable/4`
+  # moduledoc). On success the user's OTHER sessions are revoked (this one spared) so a
+  # takeover attempt is visible rather than silent.
   def enable(conn, params) do
     code = params["totp_code"]
 
     if blank?(code) do
       error(conn, 400, "TOTP code is required")
     else
-      case Totp.enable(conn.assigns.current_user, code) do
+      user = conn.assigns.current_user
+
+      case enable_within_budget(user, params["password"], code) do
         {:ok, backup_codes} ->
+          Sessions.revoke_all_for_user(user.id, auth_session_id(conn))
           json(conn, %{message: "TOTP enabled successfully", backup_codes: backup_codes})
 
-        {:error, :password_login_disabled} ->
-          error(
-            conn,
-            409,
-            "Cannot enable 2FA while password login is disabled. Enable password login first."
-          )
-
-        {:error, :already_enabled} ->
-          error(conn, 400, "TOTP is already enabled")
-
-        {:error, :not_initiated} ->
-          error(conn, 400, "TOTP setup not initiated")
-
-        {:error, :rate_limited, retry_after} ->
-          rate_limited(conn, retry_after)
-
-        {:error, :invalid_code} ->
-          error(conn, 401, "Invalid TOTP code")
+        error ->
+          enable_error(conn, error)
       end
     end
   end
+
+  # `Totp.enable/4` answers a wrong password and a wrong code differently, and reaches its own
+  # code budget only after the password passed. Without a budget here the password check was an
+  # unthrottled oracle for anyone with a session cookie. It is the `:reauth` budget, shared
+  # with `disable/2` and the other password re-confirmations, for the reason given there.
+  defp enable_within_budget(user, password, code) do
+    case RateLimiter.check_reauth(user.id) do
+      {:error, retry_after} ->
+        {:error, :rate_limited, retry_after}
+
+      :ok ->
+        result = Totp.enable(user, password, code)
+        if result == {:error, :incorrect_password}, do: RateLimiter.record_reauth_failure(user.id)
+        result
+    end
+  end
+
+  # The error ladder of `Totp.enable/4`, shared by `enable/2` and `enrol_enable/2`.
+  defp enable_error(conn, error) do
+    case error do
+      {:error, :password_login_disabled} ->
+        error(
+          conn,
+          409,
+          "Cannot enable 2FA while password login is disabled. Enable password login first."
+        )
+
+      {:error, :already_enabled} ->
+        error(conn, 400, "TOTP is already enabled")
+
+      {:error, :not_initiated} ->
+        error(conn, 400, "TOTP setup not initiated")
+
+      {:error, :password_required} ->
+        error(conn, 400, "Password is required")
+
+      {:error, :incorrect_password} ->
+        error(conn, 401, "Incorrect password", "INVALID_PASSWORD")
+
+      {:error, :rate_limited, retry_after} ->
+        rate_limited(conn, retry_after)
+
+      {:error, :invalid_code} ->
+        error(conn, 401, "Invalid TOTP code", "INVALID_TOTP_CODE")
+    end
+  end
+
+  # POST /users/totp/enrol/setup
+  #
+  # Unauthenticated like `verify-login`: the `totp_required` login rule gave this user an
+  # enrol-only token instead of a session. Same body and answer as `setup/2`.
+  def enrol_setup(conn, params) do
+    case Accounts.totp_enrol_user(params["temp_token"]) do
+      {:ok, user} ->
+        setup(Plug.Conn.assign(conn, :current_user, user), params)
+
+      {:error, :invalid_token} ->
+        error(conn, 401, "Invalid temporary token", "INVALID_TEMP_TOKEN")
+    end
+  end
+
+  # POST /users/totp/enrol/enable
+  #
+  # Arms TOTP exactly like `enable/2` (password step-up included, LDAP and OIDC accounts are
+  # exempt from it there), then finishes the login: a code just used here cannot be replayed at
+  # `verify-login`, so this mints the session itself. The answer is the `verify-login` body plus
+  # the `backup_codes`. Older sessions of the user are revoked, as `enable/2` does, so a
+  # takeover through a leaked password is visible.
+  def enrol_enable(conn, params) do
+    with {:ok, user} <- Accounts.totp_enrol_user(params["temp_token"]),
+         :ok <- require_code(params["totp_code"]),
+         {:ok, backup_codes} <-
+           enable_within_budget(user, params["password"], params["totp_code"]) do
+      user = Accounts.get_user(user.id)
+      # No session has the id "", so this revokes every older session row. Like `enable/2`,
+      # it leaves the connections of those sessions alone.
+      Sessions.revoke_all_for_user(user.id, "")
+      issue_session(conn, user, params["rememberMe"] == true, %{backup_codes: backup_codes})
+    else
+      {:error, :invalid_token} ->
+        error(conn, 401, "Invalid temporary token", "INVALID_TEMP_TOKEN")
+
+      {:error, :code_required} ->
+        error(conn, 400, "TOTP code is required")
+
+      other ->
+        enable_error(conn, other)
+    end
+  end
+
+  defp require_code(code), do: if(blank?(code), do: {:error, :code_required}, else: :ok)
 
   # POST /users/totp/disable
   # A budget is checked here, *before* `Totp.disable/4`, because that function only reaches its
@@ -148,12 +230,8 @@ defmodule TermelixWeb.TotpController do
 
   # --- session issuance (mirrors UserController.issue_session) ---------------
 
-  defp issue_session(conn, user, remember_me) do
-    ttl_seconds =
-      if remember_me, do: 30 * @day, else: Accounts.session_timeout_hours() * 3600
-
-    {device_type, device_info} = device(conn)
-    {:ok, token, _session} = Accounts.create_session(user, device_type, device_info, ttl_seconds)
+  defp issue_session(conn, user, remember_me, extra \\ %{}) do
+    {conn, token} = start_session(conn, user, remember_me)
 
     body =
       %{
@@ -164,11 +242,10 @@ defmodule TermelixWeb.TotpController do
         is_oidc: user.isOidc == true,
         totp_enabled: user.totpEnabled == true
       }
+      |> Map.merge(extra)
       |> maybe_put_token(conn, token)
 
-    conn
-    |> put_jwt_cookie(token, ttl_seconds)
-    |> json(body)
+    json(conn, body)
   end
 
   # --- helpers ---------------------------------------------------------------
@@ -187,8 +264,6 @@ defmodule TermelixWeb.TotpController do
   defp blank?(nil), do: true
   defp blank?(str) when is_binary(str), do: String.trim(str) == ""
   defp blank?(_), do: false
-
-  defp error(conn, status, message), do: conn |> put_status(status) |> json(%{error: message})
 
   # Contract 429 shape for TOTP lockout (`code: "TOTP_RATE_LIMITED"` discriminates it).
   defp rate_limited(conn, retry_after) do

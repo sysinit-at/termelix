@@ -29,6 +29,9 @@ defmodule TermelixWeb.TerminalControllerTest do
       assert conn.state == :upgraded
       assert conn.status == 101
       assert conn.halted
+      assert_received {_, :upgrade, {:websocket, {TermelixWeb.TerminalSocket, _, opts}}}
+      assert opts[:max_frame_size] == 512 * 1024
+      assert opts[:max_fragmented_message_size] == opts[:max_frame_size]
     end
 
     test "a ?ticket= upgrades exactly once (single-use); the replay gets 401", %{user: user} do

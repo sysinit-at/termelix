@@ -41,6 +41,11 @@ defmodule TermelixWeb.UserDataExportControllerTest do
       # Served as a JSON attachment.
       assert [disposition] = Plug.Conn.get_resp_header(conn, "content-disposition")
       assert disposition =~ "termelix-user-bob-export.json"
+
+      # A plaintext export is the whole secret set of a user in the clear — never cached, by
+      # an intermediary or the browser's own disk cache.
+      assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+      assert Plug.Conn.get_resp_header(conn, "pragma") == ["no-cache"]
     end
 
     test "non-admin is refused", ctx do
@@ -115,6 +120,57 @@ defmodule TermelixWeb.UserDataExportControllerTest do
 
     test "requires authentication" do
       assert build_conn() |> get("/users/data-export") |> json_response(401)
+    end
+
+    # With step-up on, a cookie alone must not open a protected host. The plaintext export gave
+    # the same cookie the host's password, and an ad-hoc connect with that password has no host
+    # row for the policy to read.
+    test "with step-up on, plaintext needs the password again; ciphertext does not", ctx do
+      Termelix.Settings.put_value("human_step_up_enabled", "true")
+
+      refused =
+        authed(ctx.bob_token)
+        |> get("/users/data-export?format=plaintext")
+        |> json_response(403)
+
+      assert refused["code"] == "REAUTH_REQUIRED"
+
+      wrong =
+        authed(ctx.bob_token)
+        |> put_req_header("x-reauth-password", "not the password")
+        |> get("/users/data-export?format=plaintext")
+        |> json_response(403)
+
+      assert wrong["code"] == "REAUTH_FAILED"
+
+      body =
+        authed(ctx.bob_token)
+        |> put_req_header("x-reauth-password", "another good long passphrase")
+        |> get("/users/data-export?format=plaintext")
+        |> json_response(200)
+
+      assert [host] = body["userData"]["sshHosts"]
+      assert host["password"] == "s3cr3t"
+
+      assert authed(ctx.bob_token) |> get("/users/data-export") |> json_response(200)
+    end
+
+    # An account that signs in through OIDC alone has no password to give. Its plaintext export
+    # stays closed while step-up is on; the ciphertext export still works.
+    test "with step-up on, an account without a password gets no plaintext export", ctx do
+      Termelix.Settings.put_value("human_step_up_enabled", "true")
+
+      import Ecto.Query, only: [from: 2]
+      Repo.update_all(from(u in User, where: u.id == ^ctx.bob.id), set: [passwordHash: ""])
+
+      refused =
+        authed(ctx.bob_token)
+        |> put_req_header("x-reauth-password", "another good long passphrase")
+        |> get("/users/data-export?format=plaintext")
+        |> json_response(403)
+
+      assert refused["code"] == "REAUTH_UNAVAILABLE"
+      assert authed(ctx.bob_token) |> get("/users/data-export") |> json_response(200)
     end
   end
 

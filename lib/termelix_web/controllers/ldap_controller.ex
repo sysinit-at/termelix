@@ -14,18 +14,18 @@ defmodule TermelixWeb.LdapController do
 
   import Plug.Conn
   import TermelixWeb.AuthHelpers
-  import TermelixWeb.ControllerHelpers, only: [client_ip: 1, error: 3]
 
-  alias Termelix.{Accounts, Ldap, RateLimiter}
+  import TermelixWeb.ControllerHelpers,
+    only: [client_ip: 1, error: 3, login_protection_refusal: 2]
 
-  @day 86_400
+  alias Termelix.{Accounts, Ldap, LoginProtection, RateLimiter}
 
   # POST /users/ldap/login
   def login(conn, params) do
     provider_id = Ldap.normalize_provider_id(params["providerId"])
     username = params["username"]
     password = params["password"]
-    remember_me = params["rememberMe"] == true
+    remember_me = Accounts.effective_remember_me(params["rememberMe"])
 
     if is_nil(provider_id) or blank?(username) or blank?(password) do
       error(conn, 400, "providerId, username, and password are required")
@@ -45,7 +45,10 @@ defmodule TermelixWeb.LdapController do
           })
 
         :ok ->
-          do_login(conn, ip, provider_id, username, password, remember_me)
+          case LoginProtection.check(ip, username) do
+            :ok -> do_login(conn, ip, provider_id, username, password, remember_me)
+            refusal -> login_protection_refusal(conn, refusal)
+          end
       end
     end
   end
@@ -58,6 +61,7 @@ defmodule TermelixWeb.LdapController do
         # mint a full (30-day-capable) session while the UI still advertises 2FA as on. Body is
         # byte-identical to `user_controller.ex:117` so the SPA's existing TOTP step applies.
         RateLimiter.reset_login(ip, username)
+        LoginProtection.clear(ip, username)
 
         json(conn, %{
           success: true,
@@ -68,7 +72,11 @@ defmodule TermelixWeb.LdapController do
 
       {:ok, user} ->
         RateLimiter.reset_login(ip, username)
-        issue_session(conn, user, remember_me)
+        LoginProtection.clear(ip, username)
+
+        if Accounts.totp_enrolment_required?(user),
+          do: totp_enrol_response(conn, user, remember_me),
+          else: issue_session(conn, user, remember_me)
 
       {:error, :provider_not_found} ->
         error(conn, 404, "LDAP provider not found")
@@ -78,6 +86,7 @@ defmodule TermelixWeb.LdapController do
 
       {:error, :invalid_credentials} ->
         RateLimiter.record_login_failure(ip, username)
+        LoginProtection.record_failure(ip, username, protocol: "ldap")
         error(conn, 401, "Invalid username or password")
 
       {:error, :not_allowed} ->
@@ -98,19 +107,13 @@ defmodule TermelixWeb.LdapController do
   # route's own `{success, message}` body (native clients also get the token, as elsewhere in
   # this port, since they cannot read the httpOnly cookie).
   defp issue_session(conn, user, remember_me) do
-    ttl_seconds =
-      if remember_me, do: 30 * @day, else: Accounts.session_timeout_hours() * 3600
-
-    {device_type, device_info} = device(conn)
-    {:ok, token, _session} = Accounts.create_session(user, device_type, device_info, ttl_seconds)
+    {conn, token} = start_session(conn, user, remember_me)
 
     body =
       %{success: true, message: "Login successful"}
       |> maybe_put_token(conn, token)
 
-    conn
-    |> put_jwt_cookie(token, ttl_seconds)
-    |> json(body)
+    json(conn, body)
   end
 
   defp maybe_put_token(body, conn, token) do

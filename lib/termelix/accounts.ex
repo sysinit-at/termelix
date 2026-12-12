@@ -192,6 +192,45 @@ defmodule Termelix.Accounts do
   # --- sessions -------------------------------------------------------------
 
   @doc """
+  The remember-me choice a login actually gets: what the client asked for, unless the
+  `remember_me_enabled` login rule is off.
+  """
+  @spec effective_remember_me(term()) :: boolean()
+  def effective_remember_me(requested), do: requested == true and Settings.remember_me_enabled?()
+
+  @doc """
+  Lifetime in seconds of a new login session. `remember_me` asks for the long-lived session
+  (`remember_me_days`), otherwise the `session_timeout_hours` setting applies. A non-zero
+  `session_max_hours` caps both. Every login path reaches this through
+  `issue_login_session/4`, so this is the only place the TTL rules live.
+  """
+  @spec login_session_ttl(boolean()) :: pos_integer()
+  def login_session_ttl(remember_me) do
+    base =
+      if remember_me == true,
+        do: Settings.remember_me_days() * 86_400,
+        else: session_timeout_hours() * 3600
+
+    case Settings.session_max_hours() do
+      0 -> base
+      max_hours -> min(base, max_hours * 3600)
+    end
+  end
+
+  @doc """
+  Mint the session for a completed login. Password, LDAP, OIDC and the TOTP second step all
+  call this, so one function decides the lifetime. Returns `{:ok, token, ttl_seconds}`, and
+  the caller sets the cookie (or hands the token over) with that same `ttl_seconds`.
+  """
+  @spec issue_login_session(User.t(), String.t(), String.t(), boolean()) ::
+          {:ok, String.t(), pos_integer()}
+  def issue_login_session(%User{} = user, device_type, device_info, remember_me) do
+    ttl_seconds = login_session_ttl(effective_remember_me(remember_me))
+    {:ok, token, _session} = create_session(user, device_type, device_info, ttl_seconds)
+    {:ok, token, ttl_seconds}
+  end
+
+  @doc """
   Create a login session and issue a session-bound JWT. Returns `{:ok, token, session}`.
   `ttl_seconds` sets both the JWT expiry and the session row's expires_at.
   """
@@ -221,6 +260,37 @@ defmodule Termelix.Accounts do
   @spec pending_totp_token(User.t()) :: String.t()
   def pending_totp_token(%User{id: user_id}),
     do: Token.sign(%{"userId" => user_id, "pendingTOTP" => true}, 600)
+
+  @doc """
+  True when the `totp_required` login rule stops `user` from getting a session until TOTP is
+  set up.
+  """
+  @spec totp_enrolment_required?(User.t()) :: boolean()
+  def totp_enrolment_required?(%User{totpEnabled: enabled}),
+    do: enabled != true and Settings.totp_required?()
+
+  @doc """
+  Issue the enrol-only token for a user who must set up TOTP before they get a session. It has
+  the `pending_totp_token/1` shape, so `verify_token/1` (every authenticated route) rejects it,
+  plus a `totpEnrol` claim. Only `POST /users/totp/enrol/setup` and `/enrol/enable` accept it.
+  """
+  @spec totp_enrol_token(User.t()) :: String.t()
+  def totp_enrol_token(%User{id: user_id}),
+    do: Token.sign(%{"userId" => user_id, "pendingTOTP" => true, "totpEnrol" => true}, 600)
+
+  @doc "Resolve the user of an enrol-only token, or `{:error, :invalid_token}`."
+  @spec totp_enrol_user(term()) :: {:ok, User.t()} | {:error, :invalid_token}
+  def totp_enrol_user(token) when is_binary(token) do
+    with {:ok, %{"pendingTOTP" => true, "totpEnrol" => true, "userId" => user_id}} <-
+           Token.verify(token),
+         %User{} = user <- get_user(user_id) do
+      {:ok, user}
+    else
+      _ -> {:error, :invalid_token}
+    end
+  end
+
+  def totp_enrol_user(_), do: {:error, :invalid_token}
 
   @doc "Revoke a single session row by id."
   @spec revoke_session(String.t()) :: :ok
@@ -254,7 +324,10 @@ defmodule Termelix.Accounts do
 
   Errors mirror the original's 401 discriminators:
   `:invalid`, `:expired`, `:totp_required`, `:session_not_found`, `:session_expired`,
-  `:user_not_found`.
+  `:session_idle`, `:user_not_found`. `:session_idle` means the `session_idle_minutes` login
+  rule ended the session (it is already revoked).
+
+  A valid session also records activity (`Termelix.Sessions.touch/2`, throttled).
   """
   @spec verify_token(String.t()) ::
           {:ok, %{user: User.t(), claims: map()}}
@@ -282,15 +355,68 @@ defmodule Termelix.Accounts do
       %Session{expiresAt: expires_at} = session ->
         # Fail closed via `Termelix.Time`: an absent or unparseable `expiresAt` is expired, not
         # valid-forever. This used to be a local parser that returned "not expired" on both.
-        if Termelix.Time.expired?(expires_at) do
-          {:error, :session_expired}
-        else
-          {:ok, session}
+        cond do
+          Termelix.Time.expired?(expires_at) ->
+            {:error, :session_expired}
+
+          over_max_age?(session) ->
+            end_session(session, :session_expired)
+
+          idle?(session) ->
+            end_session(session, :session_idle)
+
+          true ->
+            unless Termelix.Sessions.recently_touched?(session),
+              do: Termelix.Sessions.touch(session.id)
+
+            {:ok, session}
         end
     end
   end
 
   defp check_session(_), do: {:ok, :no_session}
+
+  # `session_max_hours` also ends sessions issued before the cap was set (or lowered), so the
+  # cap is a real upper bound and not only a rule for new logins.
+  defp over_max_age?(%Session{createdAt: created_at}) do
+    case Settings.session_max_hours() do
+      0 ->
+        false
+
+      max_hours ->
+        case Termelix.Time.parse_iso8601(created_at) do
+          {:ok, created} -> DateTime.diff(DateTime.utc_now(), created, :second) > max_hours * 3600
+          :error -> true
+        end
+    end
+  end
+
+  # `session_idle_minutes`: no activity for longer than the limit. `lastActiveAt` is written at
+  # most once per `Sessions.touch_interval_seconds/0`, so it can lag the real last request by
+  # that much. The check adds the same allowance, so a user who is active is never signed out,
+  # and an idle one is signed out at most one interval after the limit.
+  defp idle?(%Session{} = session) do
+    case Settings.session_idle_minutes() do
+      0 ->
+        false
+
+      minutes ->
+        limit = minutes * 60 + Termelix.Sessions.touch_interval_seconds()
+
+        case Termelix.Time.parse_iso8601(session.lastActiveAt || session.createdAt) do
+          {:ok, at} -> DateTime.diff(DateTime.utc_now(), at, :second) > limit
+          :error -> true
+        end
+    end
+  end
+
+  # A login rule ended this session: delete the row and stop the terminals and tunnels it
+  # opened, the same pair `DELETE /users/sessions/:sessionId` uses.
+  defp end_session(%Session{id: sid, userId: user_id}, reason) do
+    revoke_session(sid)
+    Termelix.Revocation.revoke_session(user_id, sid)
+    {:error, reason}
+  end
 
   defp fetch_claim_user(%{"userId" => user_id}) when is_binary(user_id), do: get_user(user_id)
   defp fetch_claim_user(_), do: nil

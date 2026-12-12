@@ -48,6 +48,24 @@ defmodule Termelix.Tmux.ParserPropertyTest do
       end
     end
 
+    property "a field carrying the separator drops the whole pane line, never shifts one" do
+      # `split_fields/2`'s old behaviour (pad/truncate to the wanted count) let a poisoned
+      # field's tail land in the NEXT column — for `list-panes`, `session_name` sits right
+      # before `id`, so this is the exact shape that could put arbitrary text where a caller
+      # expects a `%N` pane id (ARCHITECTURE_REVIEW.md defect 32). Any of the 11 fields
+      # containing the separator must make the line disappear whole, not shift.
+      check all(
+              fields <-
+                StreamData.list_of(StreamData.string(:alphanumeric, max_length: 8), length: 11),
+              poison_at <- StreamData.integer(0..10)
+            ) do
+        poisoned = List.update_at(fields, poison_at, &(&1 <> @sep <> "x"))
+        line = Enum.join(poisoned, @sep) <> "\n"
+
+        assert Tmux.parse_panes(line) == []
+      end
+    end
+
     property "numeric fields never come back as anything but integers" do
       # A host that prints garbage where a number belongs must not put a string into a field
       # the UI does arithmetic on.

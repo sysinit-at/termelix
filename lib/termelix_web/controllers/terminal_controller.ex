@@ -30,6 +30,10 @@ defmodule TermelixWeb.TerminalController do
   alias TermelixWeb.OriginCheck
   alias TermelixWeb.Plugs.Authenticate
 
+  # Terminal input arrives as JSON, including entire clipboard pastes. Bound
+  # both individual frames and Bandit's reassembled messages before decoding.
+  @max_message_size 512 * 1024
+
   def connect(conn, params) do
     if OriginCheck.allowed?(conn) do
       do_connect(conn, params)
@@ -40,14 +44,20 @@ defmodule TermelixWeb.TerminalController do
 
   defp do_connect(conn, params) do
     case authenticate(conn, params) do
-      {:ok, user_id} ->
+      {:ok, user_id, auth_session_id} ->
         # No :timeout opt: websock_adapter would otherwise arm a 60s idle-client kill;
         # sessions have their own expiry.
+        #
+        # `auth_session_id` is the `sessions` row that authorized this upgrade — carried into
+        # the socket state so a session it opens can be found and stopped by
+        # `Termelix.Revocation.revoke_session/2` when that ONE session (not the whole account)
+        # is revoked, without touching shells other sessions opened.
         conn
         |> WebSockAdapter.upgrade(
           TermelixWeb.TerminalSocket,
-          %{user_id: user_id, client: nil},
-          []
+          %{user_id: user_id, auth_session_id: auth_session_id, client: nil},
+          max_frame_size: @max_message_size,
+          max_fragmented_message_size: @max_message_size
         )
         |> halt()
 
@@ -56,42 +66,46 @@ defmodule TermelixWeb.TerminalController do
     end
   end
 
-  # Resolve a user_id for the upgrade from the first source that yields a valid user, in order:
+  # Resolve `{user_id, auth_session_id}` for the upgrade from the first source that yields a
+  # valid user, in order:
   #   1. the short-lived scoped `?ticket=` (`"ssh_ws"` salt, 30s TTL) — preferred, non-JWT;
   #   2. `?token=` — the legacy account-JWT-in-URL fallback for upstream native/Electron clients;
   #   3. the `jwt` cookie / bearer header (browsers), verified via `Accounts.verify_token/1`.
   # Only if all fail does `do_connect/2` return 401.
   defp authenticate(conn, params) do
-    with :error <- ticket_user_id(params["ticket"]),
-         :error <- token_user_id(params["token"]),
-         :error <- session_user_id(conn) do
+    with :error <- ticket_auth(params["ticket"]),
+         :error <- token_auth(params["token"]),
+         :error <- session_auth(conn) do
       :error
     end
   end
 
-  defp ticket_user_id(ticket) when is_binary(ticket) and ticket != "" do
+  defp ticket_auth(ticket) when is_binary(ticket) and ticket != "" do
     # Single-use: the first successful verify consumes the ticket's jti (see
     # `Termelix.WsTickets`), so a captured ticket cannot be replayed for a second upgrade.
-    WsTickets.consume("ssh", ticket)
+    case WsTickets.consume("ssh", ticket) do
+      {:ok, user_id, session_id} -> {:ok, user_id, session_id}
+      :error -> :error
+    end
   end
 
-  defp ticket_user_id(_), do: :error
+  defp ticket_auth(_), do: :error
 
   # Legacy compatibility fallback: the account JWT passed as the `?token=` query param
   # (upstream native/Electron terminal clients). `pendingTOTP`/expired tokens are rejected.
-  defp token_user_id(token) when is_binary(token) and token != "" do
+  defp token_auth(token) when is_binary(token) and token != "" do
     case Accounts.verify_token(token) do
-      {:ok, %{user: user}} -> {:ok, user.id}
+      {:ok, %{user: user, claims: claims}} -> {:ok, user.id, claims["sessionId"]}
       _ -> :error
     end
   end
 
-  defp token_user_id(_), do: :error
+  defp token_auth(_), do: :error
 
-  defp session_user_id(conn) do
+  defp session_auth(conn) do
     with token when is_binary(token) <- Authenticate.extract_token(conn),
-         {:ok, %{user: user}} <- Accounts.verify_token(token) do
-      {:ok, user.id}
+         {:ok, %{user: user, claims: claims}} <- Accounts.verify_token(token) do
+      {:ok, user.id, claims["sessionId"]}
     else
       _ -> :error
     end

@@ -51,6 +51,23 @@ defmodule Termelix.Terminal.RecorderTest do
 
   defp read(path, key \\ @key), do: path |> File.read!() |> StreamEnvelope.open(key)
 
+  # The "o" (output) payloads of every event, decoded and rejoined in order — every line must
+  # be valid JSON on its own (a raise here means the transcript is corrupt), and the join is
+  # what proves the bytes actually written match what the terminal printed.
+  defp transcript_data(ctx, o) do
+    path = Path.join(Recorder.directory(ctx.dir, ctx.user.id), "#{o.session_id}.cast")
+    assert {:ok, text} = read(path)
+
+    text
+    |> String.split("\n", trim: true)
+    |> tl()
+    |> Enum.map(fn line ->
+      assert [_time, "o", data] = Jason.decode!(line)
+      data
+    end)
+    |> Enum.join()
+  end
+
   describe "the transcript" do
     test "is asciicast v2, and replays what the shell printed", ctx do
       o = opts(ctx)
@@ -117,6 +134,73 @@ defmodule Termelix.Terminal.RecorderTest do
 
       rejoined = events |> Enum.map(&(Jason.decode!(&1) |> Enum.at(2))) |> Enum.join()
       assert byte_size(rejoined) == 200 * 1024
+    end
+
+    test "a huge paint's internal split never lands inside a multi-byte glyph", ctx do
+      o = opts(ctx)
+      {:ok, rec} = Recorder.start_link(o)
+
+      # "é" is 2 UTF-8 bytes (0xC3 0xA9). Placed so its continuation byte falls EXACTLY on
+      # `@max_event_bytes` (64 * 1024): a plain byte-count cut here would slice the glyph in
+      # two and hand `Jason.encode!/1` an invalid half on each side.
+      prefix = :binary.copy("x", 64 * 1024 - 1)
+      payload = prefix <> "é" <> :binary.copy("x", 10)
+
+      Recorder.record(rec, payload)
+      :ok = Recorder.stop(rec)
+
+      assert transcript_data(ctx, o) == payload
+    end
+
+    test "a non-UTF-8 chunk does not crash the recorder", ctx do
+      o = opts(ctx)
+      {:ok, rec} = Recorder.start_link(o)
+
+      # Latin-1 "é" (0xE9) alone: not valid UTF-8, the shape a Latin-1-locale remote or a
+      # genuinely malformed stream produces. `Jason.encode!/1` raises on this — before this
+      # fix, that took the whole recorder down mid-cast.
+      Recorder.record(rec, "caf\xE9 ")
+      _ = :sys.get_state(rec)
+      assert Process.alive?(rec)
+
+      Recorder.record(rec, "done\r\n")
+      :ok = Recorder.stop(rec)
+
+      assert transcript_data(ctx, o) == "caf\u{FFFD} done\r\n"
+    end
+
+    test "a glyph split across two record calls is reassembled, not replaced", ctx do
+      o = opts(ctx)
+      {:ok, rec} = Recorder.start_link(o)
+
+      # "é" (U+00E9) is 2 UTF-8 bytes (0xC3 0xA9); a detached session's SSH reads can split it
+      # across two `record/2` casts exactly like this.
+      <<lead, cont>> = "é"
+      Recorder.record(rec, "caf" <> <<lead>>)
+      _ = :sys.get_state(rec)
+      assert Process.alive?(rec)
+
+      Recorder.record(rec, <<cont>> <> " done\r\n")
+      :ok = Recorder.stop(rec)
+
+      assert transcript_data(ctx, o) == "café done\r\n"
+    end
+
+    test "a glyph split right at the end of the recording still closes with a valid, complete transcript",
+         ctx do
+      o = opts(ctx)
+      {:ok, rec} = Recorder.start_link(o)
+
+      <<lead, _cont>> = "é"
+      Recorder.record(rec, "caf" <> <<lead>>)
+      _ = :sys.get_state(rec)
+
+      # The session ends before the rest of the glyph ever arrives — `stop/1` must still
+      # produce valid, parseable JSON lines (not a raise, not a dangling incomplete byte) and
+      # must not silently drop the partial glyph.
+      :ok = Recorder.stop(rec)
+
+      assert transcript_data(ctx, o) == "caf\u{FFFD}"
     end
 
     test "drops output past the queue watermark instead of growing without bound", ctx do

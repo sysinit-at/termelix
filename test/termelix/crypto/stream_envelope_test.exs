@@ -145,6 +145,146 @@ defmodule Termelix.Crypto.StreamEnvelopeTest do
     end
   end
 
+  # `reduce_file/5` reads a file one record at a time, so the content route never holds a whole
+  # recording. It must agree with `open/2` on every case `open/2` decides, tampering included.
+  describe "reduce_file — the streaming reader" do
+    defp on_disk(bytes) do
+      path = Path.join(System.tmp_dir!(), "env-#{System.unique_integer([:positive])}.bin")
+      File.write!(path, bytes)
+      on_exit(fn -> File.rm(path) end)
+      path
+    end
+
+    defp collect(path, opts \\ []) do
+      collected =
+        Env.reduce_file(path, @key, [], fn chunk, acc -> {:cont, [chunk | acc]} end, opts)
+
+      case collected do
+        {:ok, acc, _count} ->
+          {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
+
+        {:ok, acc, _count, :unterminated} ->
+          {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), :unterminated}
+
+        {:error, reason, _acc} ->
+          {:error, reason}
+      end
+    end
+
+    test "agrees with open/2 on every case open/2 decides" do
+      {header, writer} = Env.init(@key)
+      {a, writer} = Env.seal(writer, "first")
+      {b, writer} = Env.seal(writer, "second")
+      trailer = Env.finish(writer)
+      complete = header <> a <> b <> trailer
+
+      {_other_header, other_writer} = Env.init(@key)
+      {foreign, _} = Env.seal(other_writer, "theirs")
+      <<head::binary-size(40), byte, tail::binary>> = complete
+
+      cases = %{
+        complete: complete,
+        empty_stream: sealed([]),
+        unterminated: header <> a <> b,
+        half_record: binary_part(header <> a <> b, 0, byte_size(header <> a <> b) - 3),
+        half_length: header <> a <> <<0, 0>>,
+        half_trailer: header <> a <> b <> binary_part(trailer, 0, 10),
+        flipped_byte: head <> <<Bitwise.bxor(byte, 1)>> <> tail,
+        reordered: header <> b <> a <> trailer,
+        duplicated: header <> a <> a <> trailer,
+        spliced: header <> a <> foreign <> trailer,
+        truncated_records: header <> a <> trailer,
+        forged_trailer:
+          binary_part(complete, 0, byte_size(complete) - 16) <> :binary.copy(<<7>>, 16),
+        trailing_garbage: complete <> "ignored",
+        not_ours: "just some bytes",
+        nothing: "",
+        future_version:
+          Env.magic() <> <<99>> <> binary_part(complete, 9, byte_size(complete) - 9),
+        short_header: Env.magic() <> <<1, 2, 3>>
+      }
+
+      for {name, bytes} <- cases do
+        assert collect(on_disk(bytes)) == Env.open(bytes, @key), "case #{name}"
+      end
+    end
+
+    test "never holds more than one record" do
+      chunks = for n <- 1..50, do: :binary.copy(<<n>>, 1_000)
+      path = on_disk(sealed(chunks))
+
+      sizes =
+        Env.reduce_file(path, @key, [], fn chunk, acc -> {:cont, [byte_size(chunk) | acc]} end)
+
+      assert {:ok, seen, 50} = sizes
+      assert Enum.all?(seen, &(&1 == 1_000))
+    end
+
+    test "stops after `limit` records and when the callback halts" do
+      path = on_disk(sealed(["a", "b", "c"]))
+      add = fn chunk, acc -> {:cont, acc <> chunk} end
+
+      assert {:ok, "ab", 2} = Env.reduce_file(path, @key, "", add, limit: 2)
+
+      halt_at_b = fn chunk, acc ->
+        if chunk == "b", do: {:halt, acc <> chunk}, else: {:cont, acc <> chunk}
+      end
+
+      assert {:ok, "ab", 2, :halted} = Env.reduce_file(path, @key, "", halt_at_b)
+    end
+
+    test "a file that is not there" do
+      assert {:error, :missing, :acc} =
+               Env.reduce_file("/nonexistent/x", @key, :acc, fn _, a -> {:cont, a} end)
+    end
+  end
+
+  describe "open_from — the range reader" do
+    # 25-byte header, then LENGTH(4) ‖ CIPHERTEXT(=plaintext) ‖ TAG(16) per record.
+    defp framed(chunk), do: 4 + byte_size(chunk) + 16
+    defp salt_of(bytes), do: binary_part(bytes, 9, 16)
+
+    test "decrypts a slice that starts at a record boundary, seeded with that counter" do
+      full = sealed(["alpha", "bravo", "charlie", "delta"])
+      off = Env.header_size() + framed("alpha") + framed("bravo")
+      slice = binary_part(full, off, byte_size(full) - off)
+
+      # Reaching the trailer, the count is NOT compared against the local counter (which began
+      # at 2), only the trailer MAC is verified — so this is a clean {:ok, _}, not a mismatch.
+      assert {:ok, "charliedelta"} = Env.open_from(slice, @key, salt_of(full), 2)
+    end
+
+    test "a mid-stream slice that stops before the trailer reads back :unterminated" do
+      {bytes, _writer} = write(["one", "two", "three"])
+      off = Env.header_size() + framed("one")
+      # Stop at the next boundary rather than EOF: exactly what a byte-range seek reads.
+      upper = off + framed("two")
+      slice = binary_part(bytes, off, upper - off)
+
+      assert {:ok, "two", :unterminated} = Env.open_from(slice, @key, salt_of(bytes), 1)
+    end
+
+    test "the counter is bound: a wrong start counter fails to authenticate" do
+      full = sealed(["aa", "bb", "cc"])
+      off = Env.header_size() + framed("aa")
+      slice = binary_part(full, off, byte_size(full) - off)
+
+      # The record at `off` is number 1; claiming any other number breaks its AAD.
+      assert {:error, :bad_record} = Env.open_from(slice, @key, salt_of(full), 2)
+      assert {:error, :bad_record} = Env.open_from(slice, @key, salt_of(full), 0)
+      assert {:ok, "bbcc"} = Env.open_from(slice, @key, salt_of(full), 1)
+    end
+
+    test "a slice from the wrong salt cannot open" do
+      full = sealed(["secret-here"])
+      off = Env.header_size()
+      slice = binary_part(full, off, byte_size(full) - off)
+
+      assert {:error, :bad_record} =
+               Env.open_from(slice, @key, :crypto.strong_rand_bytes(16), 0)
+    end
+  end
+
   describe "key separation" do
     test "two streams from the SAME key material use different content keys" do
       # The per-stream salt is what makes deterministic counter IVs safe: without it, record 0

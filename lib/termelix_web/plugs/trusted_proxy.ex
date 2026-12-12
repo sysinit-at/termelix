@@ -71,7 +71,7 @@ defmodule TermelixWeb.Plugs.TrustedProxy do
   end
 
   # An IPv4 client reaching the endpoint's IPv6 socket (`ip: {0,0,0,0,0,0,0,0}` in
-  # `config/runtime.exs`) has an IPv4-mapped peer address — `::ffff:10.23.56.5` as an 8-tuple, not
+  # `config/runtime.exs`) has an IPv4-mapped peer address — `::ffff:10.10.10.5` as an 8-tuple, not
   # `{10,23,56,5}`. Collapsing it first is load-bearing, not cosmetic: without it no IPv4 CIDR ever
   # matches, so the reverse proxy is never trusted, `x-forwarded-proto` is ignored, and every
   # proxied request is redirected to https — a redirect loop that the container healthcheck cannot
@@ -234,7 +234,7 @@ defmodule TermelixWeb.Plugs.TrustedProxy do
   end
 
   # Configured ranges get the same collapse as peers do, or a deployment that names its proxy in
-  # IPv4-mapped form — `TRUSTED_PROXIES="::ffff:10.23.56.5"`, which is exactly how that peer looks
+  # IPv4-mapped form — `TRUSTED_PROXIES="::ffff:10.10.10.5"`, which is exactly how that peer looks
   # on the wire — would parse to an 8-tuple and never match the normalised 4-tuple it is meant to
   # describe. The prefix shifts with the address: the mapped space is `::ffff:0:0/96`, so a /104
   # covers the same hosts as an IPv4 /8.

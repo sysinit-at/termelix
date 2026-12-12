@@ -20,6 +20,10 @@ defmodule TermelixWeb.UserDataExportController do
 
     * The self export defaults to `format=encrypted` (ciphertext envelopes — a safe backup).
       `?format=plaintext` is the explicit opt-in and still needs the caller's own DEK unlocked.
+      With the human step-up switch on (`Settings.human_step_up_enabled?/0`) it also needs the
+      password again, like the admin route: step-up says that a cookie alone must not open a
+      protected host, and this export hands the same cookie that host's password, which an
+      ad-hoc connect then uses with no host row for the policy to read.
     * The admin cross-user export additionally requires a **password re-auth** in the
       `x-reauth-password` header. `isAdmin` alone is a standing capability: a stolen admin
       token or an unattended browser would otherwise be enough to walk off with every other
@@ -69,7 +73,7 @@ defmodule TermelixWeb.UserDataExportController do
   defp admin_export_target(conn, admin, target) do
     with :ok <- target_unlocked(conn, target),
          :ok <- rate_limit(conn, "admin:#{admin.id}"),
-         :ok <- reauthenticated(conn, admin) do
+         :ok <- reauthenticated(conn, admin, "admin_export_user_data") do
       case UserDataExport.export_user_data(target.id,
              format: :plaintext,
              include_credentials: true
@@ -104,8 +108,10 @@ defmodule TermelixWeb.UserDataExportController do
         error(conn, 400, "Invalid export format")
 
       {:ok, format} ->
-        case rate_limit(conn, "self:#{user.id}") do
-          :ok -> export_own_data(conn, user, format)
+        with :ok <- rate_limit(conn, "self:#{user.id}"),
+             :ok <- self_plaintext_gate(conn, user, format) do
+          export_own_data(conn, user, format)
+        else
           {:error, refused} -> refused
         end
     end
@@ -134,6 +140,15 @@ defmodule TermelixWeb.UserDataExportController do
 
   # --- gates ------------------------------------------------------------------
 
+  # Behind the rate limit, like the admin re-auth, so bcrypt runs only for a counted request.
+  defp self_plaintext_gate(conn, user, :plaintext) do
+    if Termelix.Settings.human_step_up_enabled?(),
+      do: reauthenticated(conn, user, "export_user_data"),
+      else: :ok
+  end
+
+  defp self_plaintext_gate(_conn, _user, _format), do: :ok
+
   defp target_unlocked(conn, target) do
     if unlocked?(target.id), do: :ok, else: {:error, target_locked(conn)}
   end
@@ -160,10 +175,12 @@ defmodule TermelixWeb.UserDataExportController do
     end
   end
 
-  defp reauthenticated(conn, admin) do
+  # `admin` is whoever asks: the admin on the cross-user route, the owner on the self route.
+  # `action` names the audit row of a failed confirmation.
+  defp reauthenticated(conn, admin, action) do
     case get_req_header(conn, @reauth_header) do
       [password | _] when is_binary(password) and password != "" ->
-        verify_reauth(conn, admin, password)
+        verify_reauth(conn, admin, password, action)
 
       _ ->
         {:error, refuse(conn, "Password confirmation required", "REAUTH_REQUIRED")}
@@ -174,7 +191,7 @@ defmodule TermelixWeb.UserDataExportController do
   # `/users/totp/disable`. The export's own bucket throttles the export; it does not stop an
   # attacker with a stolen admin session from guessing the admin's password through this header
   # while leaving every other password-confirmation surface untouched.
-  defp verify_reauth(conn, admin, password) do
+  defp verify_reauth(conn, admin, password, action) do
     case RateLimiter.check_reauth(admin.id) do
       {:error, retry_after} ->
         {:error,
@@ -186,18 +203,18 @@ defmodule TermelixWeb.UserDataExportController do
          })}
 
       :ok ->
-        do_verify_reauth(conn, admin, password)
+        do_verify_reauth(conn, admin, password, action)
     end
   end
 
-  defp do_verify_reauth(conn, admin, password) do
+  defp do_verify_reauth(conn, admin, password, action) do
     case Accounts.authenticate(admin.username, password) do
       {:ok, _admin} ->
         RateLimiter.reset_reauth(admin.id)
         :ok
 
-      # An OIDC-only admin has no password to prove; cross-user export stays closed to them
-      # rather than falling back to the session token that this check exists to distrust.
+      # An OIDC-only account has no password to prove; the export stays closed to it rather
+      # than falling back to the session token that this check exists to distrust.
       {:error, :external_auth} ->
         {:error,
          refuse(
@@ -209,7 +226,7 @@ defmodule TermelixWeb.UserDataExportController do
       {:error, _reason} ->
         RateLimiter.record_reauth_failure(admin.id)
 
-        Audit.log(admin, "admin_export_user_data", "user", %{
+        Audit.log(admin, action, "user", %{
           ip_address: client_ip(conn),
           success: false,
           error_message: "password confirmation failed"
@@ -229,6 +246,11 @@ defmodule TermelixWeb.UserDataExportController do
       "content-disposition",
       ~s(attachment; filename="termelix-user-#{username}-export.json")
     )
+    # A plaintext export carries every secret this user has — password, key, keyPassword for
+    # every host and credential (see the moduledoc). Without this, an intermediary or the
+    # browser's own disk cache is as free to keep a copy as for any other JSON response.
+    |> put_resp_header("cache-control", "no-store")
+    |> put_resp_header("pragma", "no-cache")
     |> json(export)
   end
 

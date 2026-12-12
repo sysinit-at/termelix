@@ -42,6 +42,11 @@ defmodule Termelix.DataCase do
     # per-IP registration/login budgets don't leak between tests and trip spurious 429s.
     Termelix.RateLimiter.reset_all()
 
+    # The DB-backed login-protection cache is likewise a VM-global named ETS table; its DB rows
+    # are rolled back by the sandbox, but the cache entries would leak between tests. Reset it
+    # for the same reason.
+    Termelix.LoginProtection.Cache.reset_all()
+
     pid = Ecto.Adapters.SQL.Sandbox.start_owner!(Termelix.Repo, shared: not tags[:async])
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
   end

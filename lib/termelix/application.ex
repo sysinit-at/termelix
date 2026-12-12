@@ -13,9 +13,11 @@ defmodule Termelix.Application do
   def start(_type, _args) do
     # Forward crash reports and error-level logs to Sentry (no-op without a DSN).
     # `:capture_metadata` is an allowlist — it is the 13.3.0 name of the old `:metadata`
-    # option (deps/sentry/lib/sentry/logger_handler.ex:321-323). The handler has no option
-    # for the crashed process's state and last message (the option schema is
-    # logger_handler.ex:15-144), so those are stripped by a `:logger` filter instead.
+    # option. The handler has no option for the crashed process's state and last message
+    # (see the option schema at the top of deps/sentry/lib/sentry/logger_handler.ex), so
+    # those are stripped by a `:logger` filter instead. Registering our own handler also
+    # keeps Sentry 14 from attaching its auto handler, which would bypass that filter
+    # (it attaches only when `config :sentry, logs:` is set; we leave it unset).
     :logger.add_handler(:sentry_handler, Sentry.LoggerHandler, %{
       config: %{capture_metadata: [:file, :line]},
       filters: [scrub_crash_report: {&__MODULE__.scrub_crash_report/2, []}]
@@ -116,7 +118,7 @@ defmodule Termelix.Application do
   # every `restart: :temporary` terminal session) down with it. Looser intensity than the
   # core, because leaf churn under load is expected rather than fatal.
   #
-  # `max_children` on the three DynamicSupervisors is a memory bound, not a product limit:
+  # `max_children` on the DynamicSupervisors below is a memory bound, not a product limit:
   # their children are all `restart: :temporary`, so restart intensity never fires and this
   # is the only thing standing between a client that opens sessions in a loop and the node.
   defp runtime_supervisor do
@@ -126,12 +128,24 @@ defmodule Termelix.Application do
       # before the endpoint accepts a request, but isolated by `:one_for_one` so a Repo or
       # migrator restart cannot reset a brute-force counter (see core_supervisor/0).
       Termelix.EtsOwner,
+      # Warms the DB-backed brute-force protection cache from `ip_blocks` / `user_lockouts` and
+      # owns its ETS table (heir: `Termelix.EtsOwner`). After `EtsOwner` so the heir is live, and
+      # after the core supervisor's `Termelix.Repo` + `Ecto.Migrator` (they run before this whole
+      # supervisor starts) so the tables it reads at init exist.
+      Termelix.LoginProtection.Cache,
+      # Serialises every web-approval MUTATION (reads stay lock-free on the public tables). After
+      # `EtsOwner`, which owns the tables it writes. See its moduledoc for why one writer replaced
+      # five rounds of atomic-primitive fixes.
+      Termelix.WebApproval.Writer,
       {Task.Supervisor, name: Termelix.TaskSupervisor},
       {Phoenix.PubSub, name: Termelix.PubSub},
       # Persistent terminal sessions (survive WebSocket disconnects until expiry).
       {Registry, keys: :unique, name: Termelix.Terminal.Registry},
       {DynamicSupervisor,
        name: Termelix.Terminal.SessionSupervisor, strategy: :one_for_one, max_children: 200},
+      # Serializes the per-user session-cap check and the start_child that follows it — see
+      # its moduledoc for the TOCTOU a burst of concurrent connects could otherwise land.
+      Termelix.Terminal.SessionGate,
       # SSH tunnels (one supervised GenServer per active tunnel).
       {Registry, keys: :unique, name: Termelix.Tunnels.Registry},
       {DynamicSupervisor,
@@ -146,14 +160,74 @@ defmodule Termelix.Application do
       {Registry, keys: :unique, name: Termelix.Tmux.WatcherRegistry},
       {DynamicSupervisor,
        name: Termelix.Tmux.WatcherSupervisor, strategy: :one_for_one, max_children: 100},
+      # Persistent tmux control-mode channels — the push half of the monitor, opt-in and off
+      # by default. One per watched host at most, so it shares the watchers' bound; a host
+      # whose channel will not start simply keeps being polled.
+      {Registry, keys: :unique, name: Termelix.Tmux.ControlRegistry},
+      {DynamicSupervisor,
+       name: Termelix.Tmux.ControlSupervisor, strategy: :one_for_one, max_children: 100},
+      # Awaiting-input inbox consumers — one per user with interest, turning
+      # `:awaiting_input` transitions into durable, answerable items. Started by the SSE stream
+      # and the inbox API, bounded per user rather than per host.
+      {Registry, keys: :unique, name: Termelix.AgentInbox.Registry},
+      {DynamicSupervisor,
+       name: Termelix.AgentInbox.Supervisor, strategy: :one_for_one, max_children: 200},
+      # Deliver-on-idle prompt queues — one per user holding queued prompts, flushed on the
+      # agent-turn-ended / shell-finished transitions the watchers publish. Same interest-driven,
+      # per-user, bounded model as the inbox consumers above.
+      {Registry, keys: :unique, name: Termelix.PromptQueue.Registry},
+      {DynamicSupervisor,
+       name: Termelix.PromptQueue.Supervisor, strategy: :one_for_one, max_children: 200},
+      # Host reachability probers — one per user, on the same interest-driven model as the
+      # tmux watchers above. Bounded per user rather than per host, so the cap is the number
+      # of accounts being observed at once, not the size of anyone's fleet.
+      {Registry, keys: :unique, name: Termelix.Metrics.ReachabilityRegistry},
+      {DynamicSupervisor,
+       name: Termelix.Metrics.ReachabilitySupervisor, strategy: :one_for_one, max_children: 200},
       # Ages out session recordings. The retention setting has shipped since the port and has
       # never done anything — a policy that only exists in a settings screen tells an operator
       # their transcripts are being deleted while the volume fills.
       # Buffers `api_keys.last_used_at` so an agent in a loop does not write per request.
       Termelix.ApiKeys.Usage,
+      # Same buffer for `agent_hook_tokens.last_seen_at` — hooks are higher-frequency still (an
+      # event per tool call), so a write per event is even less affordable.
+      Termelix.AgentHooks.Tokens.Usage,
+      # The ONE decider for silently-dead agents: sweeps hook state stuck non-terminal past the
+      # freshness horizon and emits the synthetic transition that lets classification fall back to
+      # the heuristic. After `EtsOwner` (it reads the hook-state table) and the watcher registry
+      # (it nudges watchers).
+      Termelix.Tmux.HookState.Sweeper,
+      # Marks stale break-glass requests `"expired"` and stale access tickets inactive — the
+      # only caller `TicketRequests.sweep_expired/1` / `AccessTickets.sweep_expired/1` had
+      # outside their own tests. See its moduledoc.
+      Termelix.AccessTickets.Sweeper,
       Termelix.Terminal.RecordingPruner,
-      # Periodic node/host resource sampling for the dashboard.
+      # Brings back the tunnels a redeploy dropped. `docker compose up -d` is the ordinary
+      # update path and it silently took every forwarded port down until a human re-clicked
+      # each one — a regression against the Node backend, which auto-started them. Desired
+      # state is persisted on the host row; this reconciles the node to it, staggered, and
+      # leans on the per-tunnel retry state machine for anything unreachable.
+      Termelix.Tunnels.Resumer,
+      # One-shot: moves clear-text SOCKS5 proxy chain node passwords into the encrypted column.
+      # A boot job, not an Ecto migration, because it needs the owners' DEKs. See its moduledoc.
+      Termelix.Hosts.ChainSecretMigration,
+      # One structured line a minute saying what the node is holding. The telemetry catalogue
+      # has computed these gauges every 10s since P1 with `reporters = []` in prod, i.e. into
+      # a void; `docker logs` is the surface an operator actually reads.
+      Termelix.OpsReport,
+      # Turns reachability transitions into alert firings — the long-lived caller
+      # `Termelix.Alerts.Engine` was written for and never got, which is why alert rules had
+      # been configurable and unable to fire since the port. Started after the reachability
+      # registry above, since it claims durable probers on boot.
+      Termelix.Alerts.StatusEvaluator,
+      # Event-driven VM pathology detection (long_gc / large_heap / long_schedule) via
+      # `:erlang.system_monitor`. Not a sampler and not about hosts, despite where it sits.
       Termelix.SystemMonitor,
+      # The other axis: the HOST the VM runs on. `:os_mon`'s disksup alarms on the volume
+      # holding SQLite and the session recordings, which nothing watched. Wrapped in its own
+      # restart boundary — see the module doc — so a flapping shared alarm manager cannot
+      # exhaust the budget this whole supervisor's other, unrelated children share.
+      Termelix.HostAlarms.Supervisor,
       # Start to serve requests, typically the last entry
       TermelixWeb.Endpoint
     ]

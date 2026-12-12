@@ -5,7 +5,7 @@ defmodule TermelixWeb.AuthFlowTest do
   """
   use TermelixWeb.ConnCase
 
-  alias Termelix.{Accounts, Hosts, RateLimiter}
+  alias Termelix.{Accounts, Hosts, RateLimiter, Settings}
 
   setup do
     RateLimiter.reset_all()
@@ -109,7 +109,29 @@ defmodule TermelixWeb.AuthFlowTest do
     assert {:error, :password_too_short} = Accounts.admin_create_user("newbie", "short")
   end
 
+  # A JSON number or object in either field reached `String.downcase/1` and `Bcrypt` and
+  # answered 500.
+  test "login with a username or password that is not a string is a 400", %{conn: conn} do
+    for body <- [
+          %{username: 1, password: "pw"},
+          %{username: %{a: 1}, password: "pw"},
+          %{username: "mallory", password: 1},
+          %{username: "mallory", password: ["pw"]}
+        ] do
+      assert %{"error" => "Invalid username or password"} =
+               conn
+               |> put_req_header("content-type", "application/json")
+               |> post("/users/login", Jason.encode!(body))
+               |> json_response(400)
+    end
+  end
+
   test "login is rate limited per IP+username after 10 failures", %{conn: conn} do
+    # Isolate the RateLimiter layer: the DB-backed `LoginProtection` layer (default on) would
+    # otherwise block this IP at its own lower per-IP threshold before the 10th RateLimiter
+    # failure. `LoginProtection` has its own dedicated coverage.
+    Settings.put_value("lp_enabled", "false")
+
     # 10 failures inside the window are still plain 401s.
     for _ <- 1..10 do
       assert %{"error" => "Invalid username or password"} =
@@ -135,6 +157,10 @@ defmodule TermelixWeb.AuthFlowTest do
   end
 
   test "a successful login resets the failure budget", %{conn: conn} do
+    # Same isolation as above: this exercises the RateLimiter's per-(IP, username) budget, which
+    # the DB-backed layer's lower per-IP threshold would otherwise pre-empt.
+    Settings.put_value("lp_enabled", "false")
+
     conn
     |> post("/users/create", %{username: "carol", password: "correct horse battery staple"})
     |> json_response(200)

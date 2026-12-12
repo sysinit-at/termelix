@@ -40,7 +40,7 @@ defmodule Termelix.History do
       from c in CommandHistory,
         where: c.userId == ^user_id and c.hostId == ^host_id,
         group_by: c.command,
-        order_by: [desc: max(c.executedAt)],
+        order_by: [desc: max(c.executedAt), desc: max(c.id)],
         select: c.command,
         limit: ^limit
     )
@@ -71,71 +71,76 @@ defmodule Termelix.History do
   end
 
   @doc """
-  The `enable_command_history` flag for a host owned by the user, or nil when the host is not
-  owned (Node's per-host opt-out: only an explicit `false` suppresses saving; a missing host
-  or a null flag lets the command through).
+  Check ownership and the history setting in one query. A legacy null flag
+  permits recording. A missing row or another user's host returns nil.
   """
   @spec command_history_flag(String.t(), integer()) :: boolean() | nil
   def command_history_flag(user_id, host_id) do
     Repo.one(
       from h in Host,
         where: h.id == ^host_id and h.userId == ^user_id,
-        select: h.enableCommandHistory
+        select: coalesce(h.enableCommandHistory, true)
     )
   end
 
   # --- recent activity ------------------------------------------------------
 
+  @activity_limit 100
+
   @doc "The user's recent activity, newest first, capped at `limit` (mirrors `listByUserId`)."
   @spec list_activity(String.t(), pos_integer()) :: [RecentActivity.t()]
   def list_activity(user_id, limit) do
+    limit = min(limit, @activity_limit)
+
     Repo.all(
       from r in RecentActivity,
         where: r.userId == ^user_id,
-        order_by: [desc: r.timestamp],
+        order_by: [desc: r.timestamp, desc: r.id],
         limit: ^limit
     )
   end
 
-  @doc "Insert a recent-activity row for the user, returning the created record."
-  @spec record_activity(String.t(), String.t(), integer(), String.t()) :: RecentActivity.t()
-  def record_activity(user_id, type, host_id, host_name) do
-    Repo.insert!(%RecentActivity{
-      userId: user_id,
-      type: type,
-      hostId: host_id,
-      hostName: host_name,
-      timestamp: sqlite_now()
-    })
+  @doc "Validate and log an interaction with an owned host, then enforce retention."
+  def log_activity(user_id, host_id, attrs) do
+    changeset =
+      %RecentActivity{userId: user_id, hostId: host_id, timestamp: sqlite_now()}
+      |> RecentActivity.changeset(attrs)
+
+    if changeset.valid? do
+      # Keep the host ownership check, insert and retention in one write
+      # transaction. A concurrent host deletion cannot invalidate the check.
+      Repo.transaction(
+        fn ->
+          if is_nil(host_id) or not host_owned?(user_id, host_id), do: Repo.rollback(:not_found)
+          record = Repo.insert!(changeset)
+          trim_activity(user_id, @activity_limit)
+          record
+        end,
+        mode: :immediate
+      )
+    else
+      {:error, changeset}
+    end
   end
 
   @doc """
   Keep only the user's newest `keep_count` activity rows, deleting the rest (mirrors
   `trimUserActivity`). Returns the count deleted. A no-op when the user has `keep_count`
-  or fewer rows; otherwise a single set-based DELETE (no id list round-trip).
+  or fewer rows. SQLite can walk the user/timestamp index backwards, breaking
+  second-resolution ties by rowid. Delete only the overflow, without a COUNT.
   """
   @spec trim_activity(String.t(), non_neg_integer()) :: non_neg_integer()
   def trim_activity(user_id, keep_count) do
-    total = Repo.aggregate(from(r in RecentActivity, where: r.userId == ^user_id), :count)
+    overflow =
+      from r in RecentActivity,
+        where: r.userId == ^user_id,
+        order_by: [desc: r.timestamp, desc: r.id],
+        limit: -1,
+        offset: ^keep_count,
+        select: r.id
 
-    if total <= keep_count do
-      0
-    else
-      {count, _} =
-        Repo.delete_all(
-          from r in RecentActivity,
-            where: r.userId == ^user_id,
-            where:
-              fragment(
-                "? NOT IN (SELECT id FROM recent_activity WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?)",
-                r.id,
-                ^user_id,
-                ^keep_count
-              )
-        )
-
-      count
-    end
+    {count, _} = Repo.delete_all(from r in RecentActivity, where: r.id in subquery(overflow))
+    count
   end
 
   @doc "Delete all of the user's recent activity. Returns the count deleted."

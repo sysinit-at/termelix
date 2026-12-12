@@ -47,6 +47,15 @@ defmodule TermelixWeb.McpController do
 
   @protocol_version "2024-11-05"
 
+  # Advertised on every write tool. A dry run resolves what the call would do (host access, target,
+  # budget, web-approval decision) and does nothing: see `Termelix.Agent`'s dry run.
+  @dry_run_schema %{
+    type: "boolean",
+    description:
+      "Resolve and report what this call would do (wouldRun, target, budget, approval, " <>
+        "reasons) without doing it: no keys typed, no budget spent, no approval minted."
+  }
+
   @tools [
     %{
       # No scope, matching `Termelix.Agent.hosts/1` — which the REST door reaches with any
@@ -87,9 +96,19 @@ defmodule TermelixWeb.McpController do
       schema: %{
         type: "object",
         properties: %{
+          dryRun: @dry_run_schema,
           hostId: %{type: "integer"},
           session: %{type: "string", description: "A stable name, e.g. claude-foobar"},
-          path: %{type: "string", description: "Working directory, applied only at creation"}
+          path: %{type: "string", description: "Working directory, applied only at creation"},
+          installHooks: %{
+            type: "boolean",
+            description:
+              "Install this instance's Claude Code hook config on the host so the pane " <>
+                "reports its own lifecycle (working / awaiting approval / turn ended) instead " <>
+                "of being guessed at. Writes ~/.claude/settings.json, add-only. Off by default; " <>
+                "a failure never fails the session — check hooksInstalled in the response."
+          },
+          agentKind: %{type: "string", description: "Which agent CLI's hooks (default claude)"}
         },
         required: ["hostId", "session"]
       }
@@ -118,6 +137,7 @@ defmodule TermelixWeb.McpController do
       schema: %{
         type: "object",
         properties: %{
+          dryRun: @dry_run_schema,
           hostId: %{type: "integer"},
           paneId: %{type: "string"},
           command: %{type: "string", description: "A single line; newlines are rejected"}
@@ -134,6 +154,7 @@ defmodule TermelixWeb.McpController do
       schema: %{
         type: "object",
         properties: %{
+          dryRun: @dry_run_schema,
           hostId: %{type: "integer"},
           paneId: %{type: "string"},
           text: %{type: "string"},
@@ -164,6 +185,176 @@ defmodule TermelixWeb.McpController do
           timeoutMs: %{type: "integer", description: "Default 300000, max 900000"}
         },
         required: ["hostId", "paneId"]
+      }
+    },
+    %{
+      name: "wait_for_output",
+      scope: "tmux:wait",
+      description:
+        "Block until a literal marker string appears in a pane's screen, or timeout. Use a " <>
+          "UNIQUE marker (e.g. DONE_$RANDOM): capture-pane shows the current screen, so a marker " <>
+          "already visible matches immediately. A regex is refused — wait for a literal marker.",
+      schema: %{
+        type: "object",
+        properties: %{
+          hostId: %{type: "integer"},
+          paneId: %{type: "string"},
+          match: %{type: "string", description: "A unique literal marker, max 200 chars"},
+          lines: %{type: "integer", description: "How many lines to scan (default 200, max 2000)"},
+          timeoutMs: %{type: "integer", description: "Default 300000, max 900000"}
+        },
+        required: ["hostId", "paneId", "match"]
+      }
+    },
+    %{
+      # `scope: tmux:wait` is the filter that puts it in front of a wait-capable key. It ALSO
+      # needs tmux:write, which `Termelix.Agent.dispatch_wait/6` re-checks and refuses without —
+      # a single `scope` field cannot express "both", and the core is the honest gate anyway.
+      name: "run_and_wait",
+      scope: "tmux:wait",
+      description:
+        "Dispatch a command AND wait for the resulting pane state in ONE call, so a separate " <>
+          "run_command then wait_for_pane cannot race and report the PREVIOUS command's outcome. " <>
+          "Needs tmux:write as well as tmux:wait.",
+      schema: %{
+        type: "object",
+        properties: %{
+          dryRun: @dry_run_schema,
+          hostId: %{type: "integer"},
+          paneId: %{type: "string"},
+          command: %{type: "string", description: "A single line; newlines are rejected"},
+          until: %{
+            type: "array",
+            items: %{
+              type: "string",
+              enum: ["awaiting_input", "finished", "idle", "running", "working"]
+            },
+            description: "Default: awaiting_input and finished"
+          },
+          timeoutMs: %{type: "integer", description: "Default 300000, max 900000"}
+        },
+        required: ["hostId", "paneId", "command"]
+      }
+    },
+    %{
+      name: "list_input_requests",
+      scope: "tmux:read",
+      description:
+        "List the panes on your hosts that are blocked awaiting an answer — the durable inbox " <>
+          "of `awaiting_input` prompts. Each carries the prompt text and any parsed menu options. " <>
+          "Optionally filter to one hostId.",
+      schema: %{
+        type: "object",
+        properties: %{hostId: %{type: "integer", description: "Optional: only this host"}},
+        required: []
+      }
+    },
+    %{
+      name: "answer_input_request",
+      scope: "tmux:write",
+      description:
+        "Answer a blocked pane by its input-request id. Send `option` (a menu number — no Enter " <>
+          "is added), `text` (typed then Enter), or `dismiss: true` (Escape). The pane is " <>
+          "re-captured first: if the prompt changed or was already answered, this returns a " <>
+          "conflict and sends nothing.",
+      schema: %{
+        type: "object",
+        properties: %{
+          dryRun: @dry_run_schema,
+          id: %{type: "integer", description: "Input-request id from list_input_requests"},
+          option: %{type: "integer", description: "A menu option number to select"},
+          text: %{type: "string", description: "Free text to type, then Enter"},
+          dismiss: %{type: "boolean", description: "Dismiss the prompt (send Escape)"}
+        },
+        required: ["id"]
+      }
+    },
+    %{
+      name: "enqueue_prompt",
+      scope: "tmux:write",
+      description:
+        "Queue a single-line prompt for a busy pane; it is delivered the moment the pane is ready " <>
+          "for its next instruction — an agent's turn ending, or a shell command finishing. " <>
+          "Bounded per pane and TTL'd; re-authorized at delivery, so a key revoked while queued " <>
+          "never delivers. If the pane is already ready it is sent straight away (delivered=true).",
+      schema: %{
+        type: "object",
+        properties: %{
+          dryRun: @dry_run_schema,
+          hostId: %{type: "integer"},
+          paneId: %{type: "string"},
+          text: %{type: "string", description: "A single line; newlines are rejected"},
+          allowAnyPane: %{
+            type: "boolean",
+            description: "Queue even for a pane that is neither an agent nor a shell pane"
+          }
+        },
+        required: ["hostId", "paneId", "text"]
+      }
+    },
+    %{
+      name: "list_queued_prompts",
+      scope: "tmux:read",
+      description:
+        "List the prompts queued for delivery on a host's panes — a redacted view (id, pane, age, " <>
+          "text length, a short preview), never the full text.",
+      schema: %{
+        type: "object",
+        properties: %{hostId: %{type: "integer"}},
+        required: ["hostId"]
+      }
+    },
+    %{
+      name: "cancel_queued_prompt",
+      scope: "tmux:write",
+      description: "Cancel a queued prompt by its id before it is delivered.",
+      schema: %{
+        type: "object",
+        properties: %{
+          dryRun: @dry_run_schema,
+          hostId: %{type: "integer"},
+          itemId: %{type: "string", description: "Queued-prompt id from list_queued_prompts"}
+        },
+        required: ["hostId", "itemId"]
+      }
+    },
+    %{
+      name: "list_agent_history",
+      scope: "tmux:read",
+      description:
+        "List this key's own recent actions, newest first: verb, host, target, outcome, " <>
+          "whether it was a dry run, and when. Pass nextBefore as `before` for the next page.",
+      schema: %{
+        type: "object",
+        properties: %{
+          limit: %{type: "integer", description: "Entries per page (default 50, max 200)"},
+          before: %{type: "integer", description: "nextBefore from the previous page"}
+        },
+        required: []
+      }
+    },
+    %{
+      # No scope, and deliberately so: this is the escape hatch a key uses when another verb
+      # answered `approval_required`. Gating it on a tmux scope would let a key be handed an
+      # approvalId it then cannot wait on — and it authorizes on approval OWNERSHIP anyway
+      # (`Termelix.Agent.wait_approval/3`), not on a scope.
+      name: "wait_for_approval",
+      scope: nil,
+      description:
+        "Block until a pending web-approval for a protected host is granted or denied. Call this " <>
+          "with the approvalId a run_command/run_and_wait/wait_for_pane returned as " <>
+          "approval_required, then retry that tool once it says approved. Costs nothing while it " <>
+          "waits; a timeout returns timedOut=true, not an error.",
+      schema: %{
+        type: "object",
+        properties: %{
+          approvalId: %{
+            type: "string",
+            description: "The approvalId from an approval_required reply"
+          },
+          timeoutMs: %{type: "integer", description: "Default 300000, max 900000"}
+        },
+        required: ["approvalId"]
       }
     }
   ]
@@ -251,7 +442,11 @@ defmodule TermelixWeb.McpController do
             key,
             args["hostId"],
             to_string(args["session"] || ""),
-            [start_directory: args["path"]] ++ caller
+            [
+              start_directory: args["path"],
+              install_agent_hooks: AgentParams.install_agent_hooks(args["installHooks"]),
+              agent_kind: AgentParams.agent_kind(args["agentKind"])
+            ] ++ write_opts(args, caller)
           )
 
         "capture_pane" ->
@@ -260,7 +455,13 @@ defmodule TermelixWeb.McpController do
           )
 
         "run_command" ->
-          Agent.dispatch(key, args["hostId"], args["paneId"], args["command"] || "", caller)
+          Agent.dispatch(
+            key,
+            args["hostId"],
+            args["paneId"],
+            args["command"] || "",
+            write_opts(args, caller)
+          )
 
         "send_keys" ->
           named = if args["enter"] in [true, "true"], do: ["enter"], else: []
@@ -273,17 +474,85 @@ defmodule TermelixWeb.McpController do
             args["hostId"],
             args["paneId"],
             AgentParams.keys(args["text"], named),
-            caller
+            write_opts(args, caller)
           )
 
         "wait_for_pane" ->
-          Agent.wait(key, args["hostId"], args["paneId"],
-            until: AgentParams.until(args["until"]),
-            timeout_ms: AgentParams.timeout(args["timeoutMs"])
+          Agent.wait(
+            key,
+            args["hostId"],
+            args["paneId"],
+            [until: AgentParams.until(args["until"])] ++ timeout_opts(args)
           )
+
+        "wait_for_output" ->
+          Agent.wait_output(
+            key,
+            args["hostId"],
+            args["paneId"],
+            AgentParams.match(args["match"]),
+            [regex: AgentParams.regex(args["regex"]), lines: AgentParams.to_int(args["lines"])] ++
+              timeout_opts(args)
+          )
+
+        "run_and_wait" ->
+          Agent.dispatch_wait(
+            key,
+            args["hostId"],
+            args["paneId"],
+            args["command"] || "",
+            AgentParams.until(args["until"]),
+            timeout_opts(args) ++ write_opts(args, caller)
+          )
+
+        "list_input_requests" ->
+          opts = if args["hostId"], do: [host_id: AgentParams.to_int(args["hostId"])], else: []
+          Agent.inbox_list(key, opts)
+
+        "answer_input_request" ->
+          Agent.inbox_answer(
+            key,
+            args["id"],
+            AgentParams.inbox_choice(args),
+            write_opts(args, caller)
+          )
+
+        "enqueue_prompt" ->
+          Agent.enqueue_prompt(
+            key,
+            args["hostId"],
+            args["paneId"],
+            args["text"] || "",
+            [allow_any_pane: AgentParams.allow_any_pane(args["allowAnyPane"])] ++
+              write_opts(args, caller)
+          )
+
+        "list_queued_prompts" ->
+          Agent.list_queued(key, args["hostId"])
+
+        "cancel_queued_prompt" ->
+          Agent.cancel_queued(key, args["hostId"], args["itemId"], write_opts(args, caller))
+
+        "list_agent_history" ->
+          Agent.history(key,
+            limit: AgentParams.to_int(args["limit"]),
+            before: AgentParams.to_int(args["before"])
+          )
+
+        "wait_for_approval" ->
+          Agent.wait_approval(key, args["approvalId"], timeout_opts(args))
       end
 
     tool_result(conn, id, result)
+  end
+
+  defp write_opts(args, caller), do: [dry_run: AgentParams.dry_run(args["dryRun"])] ++ caller
+
+  # The effective timeout plus whether the ceiling clamped it, so the context echoes both — same
+  # `AgentParams` the REST door uses, so the two never disagree about the number they report.
+  defp timeout_opts(args) do
+    info = AgentParams.timeout_info(args["timeoutMs"])
+    [timeout_ms: info.effective, timeout_clamped: info.clamped]
   end
 
   # MCP's own shape for "the tool said no": a 200 carrying `isError`. An agent that gets an
@@ -291,6 +560,12 @@ defmodule TermelixWeb.McpController do
   # reason and adapting.
   defp tool_result(conn, id, {:ok, payload}),
     do: reply(conn, id, %{content: [text(payload)], isError: false})
+
+  # Feature #4: a gated tool rides the SAME approval_required body the REST door renders as 202,
+  # here on `isError: true` (MCP's "the tool said no"). Matched BEFORE the generic error clause so
+  # the meta tuple is not flattened into a message. Parity with REST is the shared `approval_payload`.
+  defp tool_result(conn, id, {:error, {:approval_required, meta}}),
+    do: reply(conn, id, %{content: [text(Agent.approval_payload(meta))], isError: true})
 
   defp tool_result(conn, id, {:error, reason}),
     do: reply(conn, id, %{content: [text(%{error: Agent.message(reason)})], isError: true})

@@ -40,13 +40,16 @@ defmodule Termelix.HttpCache do
   @spec ensure_table() :: :ok
   def ensure_table do
     try do
-      :ets.new(@table, [
-        :named_table,
-        :public,
-        :set,
-        read_concurrency: true,
-        write_concurrency: true
-      ])
+      :ets.new(
+        @table,
+        [
+          :named_table,
+          :public,
+          :set,
+          {:read_concurrency, true},
+          {:write_concurrency, true}
+        ] ++ Termelix.EtsOwner.heir_opt()
+      )
 
       :ok
     rescue

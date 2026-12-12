@@ -43,7 +43,7 @@ config :termelix,
 
 # Which direct peers may speak for a client via `x-forwarded-for` / `x-forwarded-proto`
 # (`TermelixWeb.Plugs.TrustedProxy`). Comma-separated CIDRs, bare addresses, or the tokens
-# `loopback`, `private`, `none` — e.g. TRUSTED_PROXIES="10.23.56.5,192.168.0.0/16".
+# `loopback`, `private`, `none` — e.g. TRUSTED_PROXIES="10.10.10.5,192.168.0.0/16".
 #
 # The default covers a reverse proxy on the same host or container network. It deliberately does
 # NOT include CGNAT/tailnet space (100.64.0.0/10): clients commonly reach the app port directly
@@ -62,7 +62,7 @@ config :sentry,
   environment_name: System.get_env("SENTRY_ENVIRONMENT", to_string(config_env()))
 
 if config_env() == :prod do
-  # Self-hosted defaults: everything lives under DATA_DIR (like the original Termix),
+  # Self-hosted defaults: everything lives under DATA_DIR (like the original Termelix),
   # so a bare `docker run -v data:/app/data` works with zero mandatory configuration.
   data_dir = System.get_env("DATA_DIR") || "/app/data"
   File.mkdir_p!(data_dir)
@@ -102,29 +102,8 @@ if config_env() == :prod do
   # provided via the environment.
   env_file = Path.join(data_dir, ".env")
 
-  read_env_value = fn name ->
-    with {:ok, contents} <- File.read(env_file),
-         [_, value] <- Regex.run(~r/^#{name}=(.+)$/m, contents) do
-      String.trim(value)
-    else
-      _ -> nil
-    end
-  end
-
-  secret_key_base =
-    System.get_env("SECRET_KEY_BASE") || read_env_value.("SECRET_KEY_BASE") ||
-      (fn ->
-         secret = :crypto.strong_rand_bytes(48) |> Base.encode64(padding: false)
-         contents = if File.exists?(env_file), do: File.read!(env_file), else: ""
-         # Lock the file to 0600 BEFORE writing the secret: a freshly created file
-         # lands at the umask default (typically 0644) and would be briefly
-         # world-readable with the secret inside if we chmod only afterwards.
-         # Touching + chmod first means only an empty file is ever world-readable.
-         File.touch!(env_file)
-         _ = File.chmod(env_file, 0o600)
-         File.write!(env_file, contents <> "SECRET_KEY_BASE=#{secret}\n")
-         secret
-       end).()
+  %{"SECRET_KEY_BASE" => secret_key_base} =
+    Termelix.Crypto.SecretFile.resolve!(env_file, ["SECRET_KEY_BASE"])
 
   host = System.get_env("PHX_HOST") || "example.com"
 

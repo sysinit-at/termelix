@@ -6,8 +6,8 @@ defmodule TermelixWeb.TerminalSocket do
   Client → server: `connectToHost` / `attachSession` / `resumeBinding` / `listSessions` /
   `input` / `resize` / `ping` / `disconnect`.
   Server → client: `sessionCreated` / `connected` / `sessionAttached` / `sessionExpired` /
-  `sessionList` / `tmux_session_attached` / `bindingResumed` / `data` / `error` / `pong` /
-  `disconnected`.
+  `sessionList` / `tmux_session_attached` / `bindingResumed` / `stepUpRequired` / `data` /
+  `error` / `pong` / `disconnected`.
 
   Each socket talks to a persistent `Termelix.Terminal.Session` (which owns the SSH client and
   a 512 KB scrollback). When the socket dies the session detaches and survives until its
@@ -44,6 +44,7 @@ defmodule TermelixWeb.TerminalSocket do
 
   require Logger
   # The level macros (`Logger.warning/1` and friends) are what need the require.
+  alias Termelix.ConnectPolicy
   alias Termelix.Crypto.UserKeyManager
   alias Termelix.Hosts
   alias Termelix.Schema.TerminalBinding
@@ -58,10 +59,10 @@ defmodule TermelixWeb.TerminalSocket do
 
   # Server → client frames introduced after the shipped SPA was built. See the moduledoc: these
   # are pushed only to a client that named them in `supports`.
-  @gated_frames ~w(bindingResumed)
+  @gated_frames ~w(bindingResumed stepUpRequired)
 
   # What this build can do, reported to clients on `sessionExpired`.
-  @server_supports ~w(resumeBinding bindingResumed)
+  @server_supports ~w(resumeBinding bindingResumed stepUpRequired)
 
   @impl true
   def init(state) do
@@ -77,6 +78,11 @@ defmodule TermelixWeb.TerminalSocket do
         %{
           session: nil,
           session_id: nil,
+          # The auth session (`sessions` row id) that authorized this upgrade
+          # (`TerminalController.do_connect/2`), so a session this socket opens can be found
+          # and stopped by a single-session revocation. `nil` for a caller/test that upgrades
+          # without one — those sessions are simply never matched by `stop_auth_session/2`.
+          auth_session_id: nil,
           utf8_tail: <<>>,
           supports: MapSet.new(),
           session_monitor: nil
@@ -94,7 +100,8 @@ defmodule TermelixWeb.TerminalSocket do
   def handle_in({text, [opcode: :text]}, state) do
     case Jason.decode(text) do
       {:ok, %{"type" => type} = msg} ->
-        data = msg["data"] || %{}
+        data = frame_data(type, msg["data"])
+        state = note_activity(type, state)
         dispatch(type, data, merge_supports(state, data))
 
       _ ->
@@ -103,6 +110,42 @@ defmodule TermelixWeb.TerminalSocket do
   end
 
   def handle_in(_frame, state), do: {:ok, state}
+
+  # `data` is client-controlled JSON, and the dispatch clauses read it with `data["..."]`, which
+  # raises on a list, a string or a number. One such frame used to crash the socket. `input` is
+  # the one frame whose `data` may be the keystrokes themselves, a bare string (`data_input/1`);
+  # every other frame gets a map or an empty one.
+  defp frame_data("input", data) when is_binary(data), do: data
+  defp frame_data(_type, data) when is_map(data), do: data
+  defp frame_data(_type, _data), do: %{}
+
+  # Typing in a terminal is activity for the idle sign-out rule, even though it never makes an
+  # HTTP request. Only what the user does counts: `ping` is the client's keepalive and would
+  # keep an abandoned tab signed in. The socket throttles to one touch per interval, and
+  # `Sessions.touch/2` throttles again in the database.
+  @activity_frames ~w(input resize)
+
+  defp note_activity(type, %{auth_session_id: sid} = state)
+       when type in @activity_frames and is_binary(sid) do
+    now = System.monotonic_time(:millisecond)
+    last = Map.get(state, :last_touch_ms)
+
+    if is_nil(last) or now - last >= Termelix.Sessions.touch_interval_seconds() * 1000 do
+      touch_session(sid)
+      Map.put(state, :last_touch_ms, now)
+    else
+      state
+    end
+  end
+
+  defp note_activity(_type, state), do: state
+
+  # A failed write must never cost the user their terminal.
+  defp touch_session(sid) do
+    Termelix.Sessions.touch(sid)
+  rescue
+    e -> Logger.warning("session activity touch failed: #{Exception.message(e)}")
+  end
 
   # Session output → client. Frames are JSON text, so every chunk must be valid UTF-8:
   # a multi-byte glyph split across SSH chunks (fzf's box-drawing UI makes these routine)
@@ -198,6 +241,17 @@ defmodule TermelixWeb.TerminalSocket do
     {:stop, reason, forget_session(state)}
   end
 
+  # The `resumeBinding` probe answered (see `resume_binding/2`).
+  def handle_info({ref, probe}, %{pending_resume: %{ref: ref} = pending} = state) do
+    Process.demonitor(ref, [:flush])
+    continue_resume(pending, probe, Map.delete(state, :pending_resume))
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{pending_resume: %{ref: ref}} = state) do
+    {:push, error_frame("Failed to connect to host: #{describe(reason)}"),
+     Map.delete(state, :pending_resume)}
+  end
+
   def handle_info(_msg, state), do: {:ok, state}
 
   # Socket death does NOT stop the session — it detaches (the session monitors this process)
@@ -207,18 +261,21 @@ defmodule TermelixWeb.TerminalSocket do
 
   # --- dispatch -------------------------------------------------------------
 
-  defp dispatch("connectToHost", data, state), do: connect_to_host(data, state)
+  defp dispatch("connectToHost", data, state),
+    do: connect_to_host(data, drop_pending_resume(state))
 
   defp dispatch("resumeBinding", data, state), do: resume_binding(data, state)
 
   defp dispatch("attachSession", data, state) do
+    state = drop_pending_resume(state)
     session_id = data["sessionId"]
     cols = int(data["cols"], 80)
     rows = int(data["rows"], 24)
 
-    case session_id && SessionManager.lookup(session_id, state.user_id) do
-      pid when is_pid(pid) ->
-        with {:ok, _scrollback} <- await_ready(pid),
+    case session_id && SessionManager.lookup_meta(session_id, state.user_id) do
+      {pid, meta} when is_pid(pid) ->
+        with :ok <- attach_gate(state, meta),
+             {:ok, _scrollback} <- await_ready(pid),
              {:ok, buffer} <- try_attach(pid, cols, rows, last_seq(data)) do
           # Reattach is the other entry point that binds this socket to a session.
           Logger.metadata(session_id: session_id)
@@ -232,6 +289,7 @@ defmodule TermelixWeb.TerminalSocket do
 
           {:push, frames, bind_session(state, pid, session_id)}
         else
+          {:blocked, frames} -> {:push, frames, state}
           _ -> {:push, expired_frame(session_id), state}
         end
 
@@ -275,7 +333,7 @@ defmodule TermelixWeb.TerminalSocket do
   # safe replacement would have to look like.
 
   defp dispatch("resize", data, %{session: session} = state) when is_pid(session) do
-    with c when is_integer(c) <- data["cols"], r when is_integer(r) <- data["rows"] do
+    with c when c in 1..65_535 <- data["cols"], r when r in 1..65_535 <- data["rows"] do
       Session.resize(session, c, r)
     end
 
@@ -287,7 +345,7 @@ defmodule TermelixWeb.TerminalSocket do
   defp dispatch("disconnect", _data, %{session: session} = state) do
     # Demonitor BEFORE stopping: an intentional disconnect must not come back as a `:DOWN` that
     # pushes `disconnected` onto a socket the client has already moved on from.
-    state = forget_session(state)
+    state = state |> drop_pending_resume() |> forget_session()
     stop_session(session)
     {:ok, state}
   end
@@ -302,29 +360,99 @@ defmodule TermelixWeb.TerminalSocket do
     rows = int(data["rows"], 24)
     host_config = data["hostConfig"] || %{}
 
-    case resolve_conn(host_config, state.user_id, cols, rows) do
-      {:ok, conn_opts, host_id, host_name, host} ->
-        open_session(
-          state,
-          conn_opts,
-          host_id,
-          host_name,
-          fn pid, _session_id -> post_connect(pid, data, state, host) end,
-          host
-        )
+    with {:ok, conn_opts, host_id, host_name, host} <-
+           resolve_conn(host_config, state.user_id, cols, rows),
+         :ok <- policy_gate(state, host) do
+      open_session(
+        state,
+        conn_opts,
+        host_id,
+        host_name,
+        fn pid, _session_id -> post_connect(pid, data, state, host) end,
+        host
+      )
+    else
+      {:blocked, frames} -> {:push, frames, state}
+      {:error, message} -> {:push, error_frame(message), state}
+    end
+  end
 
-      {:error, message} ->
-        {:push, error_frame(message), state}
+  # The human connect policy (`Termelix.ConnectPolicy`), asked before anything dials the host.
+  # The two entry points that OPEN an SSH connection always ask: `connectToHost` and
+  # `resumeBinding`. `attachSession` asks only for another auth session's session, see
+  # `attach_gate/2` (docs/notes/HUMAN_CONNECT_POLICY.md).
+  # An ad-hoc connect has no host row (`host` is nil) and is allowed by the policy.
+  defp policy_gate(state, host) do
+    case ConnectPolicy.check(state.user_id, host, :terminal,
+           auth_session_id: state.auth_session_id
+         ) do
+      :ok ->
+        :ok
+
+      {:step_up_required, info} = answer ->
+        # Opt-in like every newer frame: an old client gets a readable error instead of a frame
+        # it would silently ignore while it sits in "connecting".
+        case supported_frame(state, "stepUpRequired", info) do
+          [] -> {:blocked, [error_frame(ConnectPolicy.message(answer))]}
+          frames -> {:blocked, frames}
+        end
+
+      {:error, _reason} = answer ->
+        {:blocked, [error_frame(ConnectPolicy.message(answer))]}
+    end
+  end
+
+  # `attachSession` re-binds to a session that passed the gate when it opened, and a client sends
+  # it on every reconnect, so the auth session that opened a session attaches without a question.
+  # ANOTHER auth session of the same user is a different matter: its cookie may be a stolen one,
+  # and an attach hands it the scrollback and the keyboard of a host it could not open. It is
+  # asked like an open. A session of an ad-hoc connect has no host row and is allowed, like the
+  # connect itself.
+  #
+  # Two sockets without an auth session id are not "the same sign-in", so they are asked too.
+  defp attach_gate(%{auth_session_id: same}, %{auth_session_id: same}) when is_binary(same),
+    do: :ok
+
+  defp attach_gate(state, meta) do
+    case Map.get(meta, :host_id) do
+      id when is_integer(id) and id > 0 ->
+        case Hosts.get_for_user(id, state.user_id) do
+          nil -> gone_host_gate()
+          host -> policy_gate(state, host)
+        end
+
+      _ad_hoc ->
+        policy_gate(state, nil)
+    end
+  end
+
+  # The session of a SAVED host whose row is gone: the host was deleted while its session lived.
+  # "No host" must not read as "ad hoc" here, because the policy allows that. Nobody can say any
+  # more whether the host was protected, and there is no host to step up for, so with step-up on
+  # the attach is refused. The sign-in that opened the session never comes this far.
+  defp gone_host_gate do
+    if Termelix.Settings.human_step_up_enabled?() do
+      {:blocked,
+       [
+         error_frame(
+           "The host of this session was deleted. Only the sign-in that opened the session can attach to it."
+         )
+       ]}
+    else
+      :ok
     end
   end
 
   # Create the BEAM session, wait for its shell, attach this socket, and push the frames the
   # protocol has always used for a new session. `after_attach` adds whatever the entry point
-  # owes on top (tmux wrapping, the connect extras, the binding frame).
+  # owes on top (tmux wrapping, the connect extras, the binding frame) and says which shell the
+  # session ended in: `{:tmux | :plain, frames}`.
   defp open_session(state, conn_opts, host_id, host_name, after_attach, host) do
     record = recording_opts(state.user_id, host, host_id, host_name, conn_opts)
 
-    case SessionManager.create(state.user_id, host_id, host_name, conn_opts, record: record) do
+    opts = [record: record, auth_session_id: state.auth_session_id]
+
+    case SessionManager.create(state.user_id, host_id, host_name, conn_opts, opts) do
       {:ok, session_id, pid} ->
         Logger.metadata(session_id: session_id, host_id: host_id)
 
@@ -333,11 +461,17 @@ defmodule TermelixWeb.TerminalSocket do
         # frame connect failures produced before.
         with {:ok, _scrollback} <- await_ready(pid),
              {:ok, buffer} <- try_attach(pid, conn_opts.cols, conn_opts.rows, nil) do
+          # `shell` tells the client what it would type into: "plain" is a new login shell,
+          # "tmux" a tmux session that can be an old one with a program in its pane. The client
+          # types its own startup lines (environment exports, the mosh command) only into
+          # "plain". The tmux frame comes after the replay frames, which is too late to decide by.
+          {shell, extra_frames} = after_attach.(pid, session_id)
+
           frames =
             [
               frame("sessionCreated", %{sessionId: session_id}),
-              frame("connected", %{message: "Connected"})
-            ] ++ replay_frames(buffer) ++ after_attach.(pid, session_id)
+              frame("connected", %{message: "Connected", shell: Atom.to_string(shell)})
+            ] ++ replay_frames(buffer) ++ extra_frames
 
           {:push, frames, bind_session(state, pid, session_id)}
         else
@@ -350,20 +484,36 @@ defmodule TermelixWeb.TerminalSocket do
             # `:noproc` is the exception: the session is already gone, so there is nothing to
             # stop and asking would only spawn a task to discover that.
             unless reason == :noproc, do: stop_session_async(pid)
-            {:push, error_frame("Failed to connect to host: #{describe(reason)}"), state}
+            {:push, error_frame(connect_error(reason)), state}
         end
 
       {:error, reason} ->
-        {:push, error_frame("Failed to connect to host: #{describe(reason)}"), state}
+        {:push, error_frame(connect_error(reason)), state}
     end
   end
+
+  # A capacity refusal never dialled the host, so prefixing it with "Failed to connect to host"
+  # sends the reader to sshd, the network and the credentials — none of which are involved. The
+  # refusal goes out on its own; everything else keeps the wording the SPA has always shown.
+  defp connect_error(reason) do
+    if capacity?(reason),
+      do: describe(reason),
+      else: "Failed to connect to host: #{describe(reason)}"
+  end
+
+  defp capacity?(reason), do: reason in [:session_limit, :max_children]
 
   # Saved host: re-fetch by id and decrypt secrets under the user's DEK (list responses
   # strip them). Ad-hoc: use the supplied fields directly. The host row travels back with the
   # connection options because the tmux decision below is read off it, not off the request.
+  # The id is parsed before it reaches the query: Ecto raises on a value it cannot cast to an
+  # integer id ("abc", a float, a list), and that raise used to take the socket down with it.
   defp resolve_conn(%{"id" => id}, user_id, cols, rows) when not is_nil(id) do
-    case Hosts.fetch_for_connect(id, user_id) do
-      {:ok, host} -> {:ok, host_conn_opts(host, cols, rows), host.id, host_label(host), host}
+    with host_id when is_integer(host_id) <- int_id(id),
+         {:ok, host} <- Hosts.fetch_for_connect(host_id, user_id) do
+      {:ok, host_conn_opts(host, cols, rows), host.id, host_label(host), host}
+    else
+      nil -> {:error, "Host not found"}
       {:error, :locked} -> {:error, "Encrypted data is locked"}
       {:error, :not_found} -> {:error, "Host not found"}
     end
@@ -435,11 +585,41 @@ defmodule TermelixWeb.TerminalSocket do
         key: key,
         cols: Map.get(conn_opts, :cols, 80),
         rows: Map.get(conn_opts, :rows, 24),
-        dir: data_dir()
+        dir: data_dir(),
+        # Which container the recorder writes. Threaded to `Session.start_recorder/1`, which
+        # holds it next to the pid so every tap dispatches through the chosen module.
+        writer_mod: recording_writer_mod()
       }
     else
       _ -> nil
     end
+  end
+
+  # The format setting defaults to asciicast, so turning recording ON does not silently switch
+  # the container: NDJSON is a second, deliberate choice. App env wins over the stored setting,
+  # matching `recording_enabled?/0` — the kill switch stays reachable when the database is not.
+  defp recording_writer_mod do
+    case recording_format() do
+      "ndjson" -> Termelix.Terminal.NdjsonRecorder
+      _ -> Termelix.Terminal.Recorder
+    end
+  end
+
+  defp recording_format do
+    case Application.get_env(:termelix, :session_recording_format) do
+      "ndjson" ->
+        "ndjson"
+
+      "asciicast" ->
+        "asciicast"
+
+      _ ->
+        if Termelix.Settings.get_value("session_recording_format") == "ndjson",
+          do: "ndjson",
+          else: "asciicast"
+    end
+  rescue
+    _error -> "asciicast"
   end
 
   defp data_dir,
@@ -464,23 +644,19 @@ defmodule TermelixWeb.TerminalSocket do
   # `attachSession` answers `sessionExpired` — and today the SPA's only fallback is
   # `connectToHost`, a brand new shell, which loses whatever the operator (or their agent) was
   # doing. The tmux session is still there; this reattaches to it.
+  #
+  # The check that the tmux session still exists is an SSH exec, and on a dead or half-open host
+  # it can take the whole exec budget (about 105 s). It ran inside this process, so the socket
+  # answered nothing, not even `ping`, until it returned. It now runs as a task; the resume
+  # continues in `handle_info/2` (`continue_resume/3`) when the answer arrives.
   defp resume_binding(data, state) do
-    cols = int(data["cols"], 80)
-    rows = int(data["rows"], 24)
+    state = drop_pending_resume(state)
 
     with {:ok, host, name} <- resolve_binding(data, state.user_id),
-         :ok <- ensure_session_live(host, name, state.user_id) do
-      conn_opts = host_conn_opts(host, cols, rows)
-
-      open_session(
-        state,
-        conn_opts,
-        host.id,
-        host_label(host),
-        fn pid, session_id -> resume_frames(pid, state, host, name, session_id) end,
-        host
-      )
+         :ok <- policy_gate(state, host) do
+      {:ok, start_resume_probe(state, host, name, data)}
     else
+      {:blocked, frames} -> {:push, frames, state}
       {:error, message} -> {:push, error_frame(message), state}
     end
   end
@@ -533,11 +709,59 @@ defmodule TermelixWeb.TerminalSocket do
     end
   end
 
+  # The decrypted host lives only in the probe task. The socket keeps its id and fetches it again
+  # when the answer arrives: socket state must not hold a password or key for up to the whole
+  # exec budget, where a crash report would print it (`SSH.Client` drops its opts for the same
+  # reason).
+  defp start_resume_probe(state, host, name, data) do
+    task =
+      Task.Supervisor.async_nolink(Termelix.TaskSupervisor, fn ->
+        Tmux.session_exists?(host, name)
+      end)
+
+    Map.put(state, :pending_resume, %{ref: task.ref, host_id: host.id, name: name, data: data})
+  end
+
+  # Any newer request that binds this socket supersedes a resume still waiting for its probe;
+  # the late answer then falls through to the catch-all `handle_info/2`.
+  defp drop_pending_resume(%{pending_resume: %{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    Map.delete(state, :pending_resume)
+  end
+
+  defp drop_pending_resume(state), do: state
+
+  defp continue_resume(%{host_id: host_id, name: name, data: data}, probe, state) do
+    with :ok <- session_live(probe, host_id, name, state.user_id),
+         {:ok, host} <- refetch_host(host_id, state.user_id) do
+      conn_opts = host_conn_opts(host, int(data["cols"], 80), int(data["rows"], 24))
+
+      open_session(
+        state,
+        conn_opts,
+        host.id,
+        host_label(host),
+        fn pid, session_id -> resume_frames(pid, state, host, name, session_id) end,
+        host
+      )
+    else
+      {:error, message} -> {:push, error_frame(message), state}
+    end
+  end
+
+  defp refetch_host(host_id, user_id) do
+    case Hosts.fetch_for_connect(host_id, user_id) do
+      {:ok, host} -> {:ok, host}
+      {:error, :locked} -> {:error, "Encrypted data is locked"}
+      {:error, :not_found} -> {:error, "Host not found"}
+    end
+  end
+
   # A resume that finds nothing to resume must say so. `Tmux.new_or_attach_command/2` would
   # happily CREATE the session (`-A`), leaving the operator in a brand new empty shell that
   # looks like the one they lost — the one outcome this frame exists to prevent.
-  defp ensure_session_live(host, name, user_id) do
-    case Tmux.session_exists?(host, name) do
+  defp session_live(probe, host_id, name, user_id) do
+    case probe do
       {:ok, true} ->
         :ok
 
@@ -551,7 +775,7 @@ defmodule TermelixWeb.TerminalSocket do
         # session is still running is exactly what survives a redeploy, and reaping those would
         # destroy the feature this table exists for. Only a session the HOST says is gone is
         # safe to forget.
-        forget_dead_binding(user_id, host.id, name)
+        forget_dead_binding(user_id, host_id, name)
         {:error, "That tmux session is no longer running on the host"}
 
       {:error, reason} ->
@@ -577,16 +801,17 @@ defmodule TermelixWeb.TerminalSocket do
       {:ok, used} ->
         binding = record_binding(state.user_id, host, used)
 
-        [frame("tmux_session_attached", %{sessionName: used})] ++
-          supported_frame(state, "bindingResumed", %{
-            sessionId: session_id,
-            hostId: host.id,
-            bindingId: binding && binding.id,
-            tmuxSession: used
-          })
+        {:tmux,
+         [frame("tmux_session_attached", %{sessionName: used})] ++
+           supported_frame(state, "bindingResumed", %{
+             sessionId: session_id,
+             hostId: host.id,
+             bindingId: binding && binding.id,
+             tmuxSession: used
+           })}
 
       :error ->
-        [error_frame("Could not attach to the tmux session")]
+        {:plain, [error_frame("Could not attach to the tmux session")]}
     end
   end
 
@@ -619,7 +844,8 @@ defmodule TermelixWeb.TerminalSocket do
 
   # Once the shell is up, either make a remote tmux session the shell, or run the connect
   # extras the SPA sent (`terminal/index.ts: runPostShellCommands`): an `initialPath` cd typed
-  # immediately and an `executeCommand` after a short delay. Returns the extra frames to push.
+  # immediately and an `executeCommand` after a short delay. Returns the shell the session
+  # ended in and the extra frames to push.
   defp post_connect(pid, data, state, host) do
     case tmux_shell(host, data, state.user_id) do
       {:ok, name} -> connect_tmux_frames(pid, state.user_id, host, name, data)
@@ -643,7 +869,7 @@ defmodule TermelixWeb.TerminalSocket do
         # applied it with `-c` when the session was created, and typing a `cd` on a resume would
         # move an agent that is already working somewhere else.
         queue_execute_command(pid, data)
-        [frame("tmux_session_attached", %{sessionName: used})]
+        {:tmux, [frame("tmux_session_attached", %{sessionName: used})]}
 
       :error ->
         # tmux would not start: fall back to a plain shell rather than leaving the operator with
@@ -826,7 +1052,7 @@ defmodule TermelixWeb.TerminalSocket do
 
     queue_execute_command(pid, data)
 
-    []
+    {:plain, []}
   end
 
   # Shared by the plain and tmux paths — see connect_tmux_frames/5 for why the tmux path needs
@@ -862,11 +1088,11 @@ defmodule TermelixWeb.TerminalSocket do
 
   # Host and binding ids arrive from JSON, where the SPA is not consistent about numbers vs.
   # strings; the contexts query integer columns and would raise on a binary.
-  defp int_id(v) when is_integer(v) and v > 0, do: v
+  defp int_id(v) when v in 1..9_223_372_036_854_775_807, do: v
 
-  defp int_id(v) when is_binary(v) do
+  defp int_id(v) when is_binary(v) and byte_size(v) <= 64 do
     case Integer.parse(String.trim(v)) do
-      {id, ""} when id > 0 -> id
+      {id, ""} -> int_id(id)
       _ -> nil
     end
   end
@@ -875,8 +1101,6 @@ defmodule TermelixWeb.TerminalSocket do
 
   # --- frames ---------------------------------------------------------------
 
-  # A client advertises the new frame types it understands once, on any frame; the set is
-  # cumulative for the life of the socket.
   # Every path that binds this socket to a session goes through here, so the monitor can never
   # be forgotten on one of them — and the previous session's monitor is always released, or a
   # socket that reconnects a few times accumulates stale refs whose `:DOWN` would tear down the
@@ -896,9 +1120,10 @@ defmodule TermelixWeb.TerminalSocket do
 
   defp demonitor_session(state), do: state
 
+  # Cap cumulative state at the set of frames we can actually send.
   defp merge_supports(state, %{"supports" => list}) when is_list(list) do
-    advertised = for type <- list, is_binary(type), into: MapSet.new(), do: type
-    Map.put(state, :supports, MapSet.union(supports(state), advertised))
+    known = for type <- @gated_frames, type in list, into: supports(state), do: type
+    Map.put(state, :supports, known)
   end
 
   defp merge_supports(state, _data), do: state
@@ -920,31 +1145,15 @@ defmodule TermelixWeb.TerminalSocket do
 
   # --- helpers --------------------------------------------------------------
 
-  # Split a chunk into its longest valid-UTF-8 prefix (invalid bytes replaced) and the
-  # incomplete trailing codepoint, if any, to carry into the next chunk.
   @doc """
   Split a byte stream into `{sendable_utf8, held_tail}`.
 
-  Public because it is the one function here whose failure kills a live terminal: a multi-byte
-  glyph split across two SSH reads (fzf's box drawing does it on every redraw) that reaches the
-  JSON encoder half-finished crashes the socket mid-stream. Properties over arbitrary bytes are
-  the only way to be confident about it, and they cannot reach a private function.
+  Kept as a public entry point because it is the one function here whose failure kills a live
+  terminal (a multi-byte glyph split across two SSH reads); the implementation now lives in
+  `Termelix.Utf8` so the tmux, SFTP and recorder paths share the exact same rule.
   """
   @spec sanitize_utf8(binary()) :: {binary(), binary()}
-  def sanitize_utf8(bin), do: sanitize_utf8(bin, [])
-
-  defp sanitize_utf8(bin, acc) do
-    case :unicode.characters_to_binary(bin, :utf8, :utf8) do
-      valid when is_binary(valid) ->
-        {IO.iodata_to_binary(Enum.reverse([valid | acc])), <<>>}
-
-      {:incomplete, valid, rest} ->
-        {IO.iodata_to_binary(Enum.reverse([valid | acc])), rest}
-
-      {:error, valid, <<_bad, rest::binary>>} ->
-        sanitize_utf8(rest, ["\u{FFFD}", valid | acc])
-    end
-  end
+  defdelegate sanitize_utf8(bin), to: Termelix.Utf8, as: :sanitize
 
   # A replay is `%{data:, from:, to:, reset:}` from `Session.attach/5`. `reset` says whether the
   # client may append it (a delta continuing its stream) or must clear first (the buffer was
@@ -1041,12 +1250,31 @@ defmodule TermelixWeb.TerminalSocket do
   defp frame(type, payload), do: {:text, Jason.encode!(Map.put(payload, :type, type))}
   defp error_frame(message), do: frame("error", %{message: message})
 
-  defp int(v, _default) when is_integer(v) and v > 0, do: v
+  defp int(v, _default) when v in 1..65_535, do: v
   defp int(_v, default), do: default
 
   defp describe(:timeout), do: "timed out waiting for the shell"
   defp describe(:noproc), do: "the session ended before it was ready"
-  defp describe(:session_limit), do: "too many open sessions"
+  # The two capacity refusals, each worded for whoever can actually clear it. Both used to reach
+  # the client through the `inspect/1` fallthrough at the bottom of this chain, so a user at the
+  # cap was shown "Failed to connect to host: :max_children" — a BEAM internal naming neither the
+  # problem nor a way out of it. `:session_limit` is this account's ten sessions (the user closes
+  # a tab); `:max_children` is the node's own bound (only an operator can move it).
+  #
+  # These sentences are load-bearing beyond being read. `error-policy.ts` classifies an `error`
+  # frame by matching its text: "connection"/"timeout"/"network" mark it transient, "auth" with
+  # "failed" marks it fatal and poisons the tab. A capacity refusal is neither, so it must fall
+  # through to `display` — which is exactly why none of those words appear below.
+  defp describe(:session_limit),
+    do:
+      "You already have #{SessionManager.max_sessions_per_user()} terminal sessions open — " <>
+        "close one you are not using and try again."
+
+  defp describe(:max_children),
+    do:
+      "The server is at its terminal-session capacity — close an unused session and retry, " <>
+        "or ask an operator to raise the limit."
+
   defp describe({:connect_failed, reason}) when is_list(reason), do: List.to_string(reason)
   defp describe({:connect_failed, reason}), do: inspect(reason)
   defp describe(reason), do: inspect(reason)

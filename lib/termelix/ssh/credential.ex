@@ -118,7 +118,7 @@ defmodule Termelix.SSH.Credential do
   Emits `[:termelix, :ssh, :credential, :resolve]` only for the resolutions worth reviewing —
   two secrets present, or a declaration that did not match what is stored. Metadata carries the
   method, the *normalized* declaration and the mode; never a secret, and never the raw
-  `authType` string, which is caller-supplied (`host_controller.ex:152`) and so must not enter
+  `authType` string, which is caller-supplied (`host_params.ex`, `build_create_attrs/2`) and so must not enter
   telemetry.
   """
   @spec resolve(map(), keyword()) :: t()
@@ -302,7 +302,7 @@ defmodule Termelix.SSH.Credential do
     |> prune(mode, auth)
   end
 
-  # `authType` is a free-form string off the API (`host_controller.ex:152` takes it straight
+  # `authType` is a free-form string off the API (`host_params.ex`, `build_create_attrs/2` takes it straight
   # from params), so it is folded into a closed set before it is matched on or recorded.
   defp normalize_declared(declared) when is_atom(declared) and not is_nil(declared) do
     if declared in [:password, :key, :agent, :none], do: declared, else: :other

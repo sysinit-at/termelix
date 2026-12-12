@@ -28,45 +28,68 @@ defmodule Termelix.OpenTabs do
   end
 
   @doc """
-  Insert or update a single tab from the raw (string-keyed) request body. On update the tab's
+  Insert or update a single tab from the raw (string-keyed) request body, in one atomic
+  `Repo.insert` with `on_conflict: :id`, so two concurrent upserts of the same id race in the
+  database rather than in a check-then-write gap in this process. On update the tab's
   `backendSessionId` is preserved when the body omits the key (matching the Node `!== undefined`
   guard) and overwritten otherwise; `hostId`/`backendSessionId` default to null on insert.
+
+  `id` is client-supplied, so the on-conflict update is itself scoped to `userId`: a caller
+  reusing an id another user already owns hits the conflict but updates no row (the `WHERE`
+  excludes it), and `stale_error_field: :id` turns that into `{:error, :foreign_id}` instead of
+  silently adopting the row or raising.
   """
-  @spec upsert_for_user(String.t(), map()) :: :ok
+  @spec upsert_for_user(String.t(), map()) :: :ok | {:error, :foreign_id}
   def upsert_for_user(user_id, params) do
     id = params["id"]
+    now = iso_now()
 
-    case get_owned(user_id, id) do
-      nil ->
-        Repo.insert!(
-          UserOpenTab.changeset(%UserOpenTab{}, %{
-            id: id,
-            userId: user_id,
-            tabType: params["tabType"],
-            hostId: params["hostId"],
-            label: params["label"],
-            tabOrder: params["tabOrder"],
-            backendSessionId: params["backendSessionId"],
-            createdAt: sqlite_now(),
-            updatedAt: iso_now()
-          })
-        )
+    changeset =
+      UserOpenTab.changeset(%UserOpenTab{}, %{
+        id: id,
+        userId: user_id,
+        tabType: params["tabType"],
+        hostId: params["hostId"],
+        label: params["label"],
+        tabOrder: params["tabOrder"],
+        backendSessionId: params["backendSessionId"],
+        createdAt: sqlite_now(),
+        updatedAt: now
+      })
 
-      %UserOpenTab{} = existing ->
-        Repo.update_all(
-          from(t in UserOpenTab, where: t.id == ^id and t.userId == ^user_id),
-          set: [
-            tabType: params["tabType"],
-            hostId: params["hostId"],
-            label: params["label"],
-            tabOrder: params["tabOrder"],
-            backendSessionId: backend_session_id(params, existing),
-            updatedAt: iso_now()
-          ]
-        )
+    result =
+      Repo.insert(changeset,
+        conflict_target: :id,
+        on_conflict: conflict_update_query(user_id, params, now),
+        stale_error_field: :id
+      )
+
+    case result do
+      {:ok, _tab} -> :ok
+      {:error, _changeset} -> {:error, :foreign_id}
     end
+  end
 
-    :ok
+  # The on-conflict UPDATE, scoped to the caller's own rows. `backendSessionId` is included only
+  # when the request body supplies it — omitting it from `set:` leaves the column untouched,
+  # which is what preserves the existing value (there is no fetched "existing" struct to read it
+  # from any more; the column itself is the source of truth).
+  defp conflict_update_query(user_id, params, now) do
+    base = [
+      tabType: params["tabType"],
+      hostId: params["hostId"],
+      label: params["label"],
+      tabOrder: params["tabOrder"],
+      updatedAt: now
+    ]
+
+    if Map.has_key?(params, "backendSessionId") do
+      from t in UserOpenTab,
+        where: t.userId == ^user_id,
+        update: [set: ^[{:backendSessionId, params["backendSessionId"]} | base]]
+    else
+      from t in UserOpenTab, where: t.userId == ^user_id, update: [set: ^base]
+    end
   end
 
   @doc """
@@ -133,15 +156,6 @@ defmodule Termelix.OpenTabs do
   end
 
   # --- helpers --------------------------------------------------------------
-
-  defp get_owned(user_id, id), do: Repo.get_by(UserOpenTab, id: id, userId: user_id)
-
-  # Keep the stored value when the caller omits the key; overwrite (incl. to null) when present.
-  defp backend_session_id(params, existing) do
-    if Map.has_key?(params, "backendSessionId"),
-      do: params["backendSessionId"],
-      else: existing.backendSessionId
-  end
 
   defp put_if_present(set, params, key, field) do
     if Map.has_key?(params, key), do: [{field, params[key]} | set], else: set

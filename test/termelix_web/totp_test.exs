@@ -19,7 +19,8 @@ defmodule TermelixWeb.TotpTest do
   """
   use TermelixWeb.ConnCase
 
-  alias Termelix.{Accounts, RateLimiter, Totp}
+  alias Termelix.{Accounts, Id, RateLimiter, Repo, Sessions, Totp}
+  alias Termelix.Schema.User
   alias TermelixWeb.TotpController
 
   @password "correct horse battery staple"
@@ -52,7 +53,7 @@ defmodule TermelixWeb.TotpTest do
       {:ok, %{secret: secret}} = Totp.setup(user)
       user = Accounts.get_user(user.id)
 
-      assert {:ok, codes} = Totp.enable(user, current_code(secret))
+      assert {:ok, codes} = Totp.enable(user, @password, current_code(secret))
       assert length(codes) == 8
       assert Enum.all?(codes, &(String.length(&1) == 8))
 
@@ -65,11 +66,58 @@ defmodule TermelixWeb.TotpTest do
     test "enable rejects an invalid code", %{user: user} do
       {:ok, %{secret: secret}} = Totp.setup(user)
       user = Accounts.get_user(user.id)
-      assert {:error, :invalid_code} = Totp.enable(user, invalid_code(secret))
+      assert {:error, :invalid_code} = Totp.enable(user, @password, invalid_code(secret))
     end
 
     test "enable before setup is not_initiated", %{user: user} do
-      assert {:error, :not_initiated} = Totp.enable(user, "123456")
+      assert {:error, :not_initiated} = Totp.enable(user, @password, "123456")
+    end
+
+    test "enable without a password is password_required", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      user = Accounts.get_user(user.id)
+      assert {:error, :password_required} = Totp.enable(user, nil, current_code(secret))
+    end
+
+    test "enable with a wrong password is incorrect_password", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      user = Accounts.get_user(user.id)
+
+      assert {:error, :incorrect_password} =
+               Totp.enable(user, "wrong-password", current_code(secret))
+    end
+
+    # An admin can link an OIDC identity to a password account. The link sets `isOidc` and
+    # keeps the password, so the exemption goes by the stored hash and not by the flag.
+    test "enable asks a linked account for its password", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(link_oidc!(user))
+      linked = Accounts.get_user(user.id)
+
+      assert {:error, :password_required} = Totp.enable(linked, nil, current_code(secret))
+      assert {:error, :incorrect_password} = Totp.enable(linked, "guess", current_code(secret))
+      refute Accounts.get_user(user.id).totpEnabled
+
+      assert {:ok, _codes} = Totp.enable(linked, @password, current_code(secret))
+    end
+
+    test "disable asks a linked account for its password", %{user: user} do
+      {enabled, secret, _backup_codes} = enable_totp!(user)
+      linked = link_oidc!(enabled)
+
+      assert {:error, {:missing_credentials, false}} =
+               Totp.disable(linked, nil, current_code(secret))
+
+      assert {:error, :incorrect_password} = Totp.disable(linked, "guess", current_code(secret))
+      assert Accounts.get_user(user.id).totpEnabled
+    end
+
+    test "enable with the code alone is allowed for a user with no password", %{user: _user} do
+      oidc_user = insert_oidc_user()
+      {:ok, %{secret: secret}} = Totp.setup(oidc_user)
+      oidc_user = Accounts.get_user(oidc_user.id)
+
+      assert {:ok, codes} = Totp.enable(oidc_user, nil, current_code(secret))
+      assert length(codes) == 8
     end
 
     test "verify_login accepts a valid pending token + current code", %{user: user} do
@@ -99,6 +147,22 @@ defmodule TermelixWeb.TotpTest do
       {enabled_user, secret, _codes} = enable_totp!(user)
       {:ok, real_token, _session} = Accounts.create_session(enabled_user, "web", "test", 3600)
       assert {:error, :invalid_token} = Totp.verify_login(real_token, current_code(secret))
+    end
+
+    # Two requests that both loaded the user before either wrote. The list of codes came from
+    # the caller's copy of the row, so the same code passed twice, and two different codes
+    # written from the same copy put the first one back.
+    test "a backup code is used once, also by callers with an old copy of the user", %{
+      user: user
+    } do
+      {enabled, _secret, [first, second | _]} = enable_totp!(user)
+
+      assert :ok = Totp.verify_step_up(enabled, first)
+      assert {:error, :invalid_code, _} = Totp.verify_step_up(enabled, first)
+
+      assert :ok = Totp.verify_step_up(enabled, second)
+      assert {:error, :invalid_code, _} = Totp.verify_step_up(Accounts.get_user(user.id), first)
+      assert {:error, :invalid_code, _} = Totp.verify_step_up(Accounts.get_user(user.id), second)
     end
 
     test "disable with password + code clears the secret and backup codes", %{user: user} do
@@ -147,7 +211,7 @@ defmodule TermelixWeb.TotpTest do
       now = System.os_time(:second)
       code = code_at(secret, now)
 
-      assert {:ok, _codes} = Totp.enable(Accounts.get_user(user.id), code, now)
+      assert {:ok, _codes} = Totp.enable(Accounts.get_user(user.id), @password, code, now)
 
       temp = Accounts.pending_totp_token(Accounts.get_user(user.id))
       assert {:error, :invalid_code, _} = Totp.verify_login(temp, code, now)
@@ -203,7 +267,7 @@ defmodule TermelixWeb.TotpTest do
       {:ok, %{secret: new_secret}} = Totp.setup(Accounts.get_user(user.id))
 
       assert {:ok, _codes} =
-               Totp.enable(Accounts.get_user(user.id), code_at(new_secret, now), now)
+               Totp.enable(Accounts.get_user(user.id), @password, code_at(new_secret, now), now)
     end
   end
 
@@ -252,11 +316,32 @@ defmodule TermelixWeb.TotpTest do
       bad = invalid_code(secret)
 
       for _ <- 1..5 do
-        assert {:error, :invalid_code} = Totp.enable(user, bad)
+        assert {:error, :invalid_code} = Totp.enable(user, @password, bad)
       end
 
-      assert {:error, :rate_limited, retry} = Totp.enable(user, bad)
+      assert {:error, :rate_limited, retry} = Totp.enable(user, @password, bad)
       assert is_integer(retry) and retry > 0
+    end
+
+    test "exhausting disable's failed-code budget does not touch the login TOTP budget", %{
+      user: user
+    } do
+      {enabled_user, secret, _codes} = enable_totp!(user)
+      bad = invalid_code(secret)
+
+      for _ <- 1..5 do
+        assert {:error, :invalid_reauth} = Totp.disable(enabled_user, @password, bad)
+      end
+
+      assert {:error, :rate_limited, retry} = Totp.disable(enabled_user, @password, bad)
+      assert is_integer(retry) and retry > 0
+
+      # A real login's TOTP check is a separate bucket (`{:totp, user_id}` vs
+      # `{:reauth_totp, user_id}`) — the owner locked out of the authenticated `disable`
+      # action by five fumbled codes can still complete a login with the correct one.
+      temp = Accounts.pending_totp_token(enabled_user)
+      assert {:ok, verified} = Totp.verify_login(temp, current_code(secret))
+      assert verified.id == enabled_user.id
     end
   end
 
@@ -295,16 +380,58 @@ defmodule TermelixWeb.TotpTest do
       bad = invalid_code(secret)
 
       for _ <- 1..5 do
-        user |> user_conn() |> TotpController.enable(%{"totp_code" => bad}) |> json_response(401)
+        user
+        |> user_conn()
+        |> TotpController.enable(%{"password" => @password, "totp_code" => bad})
+        |> json_response(401)
       end
 
       resp =
         user
         |> user_conn()
-        |> TotpController.enable(%{"totp_code" => bad})
+        |> TotpController.enable(%{"password" => @password, "totp_code" => bad})
         |> json_response(429)
 
       assert resp["code"] == "TOTP_RATE_LIMITED"
+    end
+
+    # `enable` answers "wrong password" and "wrong code" differently, so without a budget a
+    # stolen cookie could guess the account password there, one bcrypt per request.
+    test "enable stops answering password guesses after five wrong ones", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      user = Accounts.get_user(user.id)
+
+      for _ <- 1..5 do
+        user
+        |> user_conn()
+        |> TotpController.enable(%{"password" => "guess", "totp_code" => current_code(secret)})
+        |> json_response(401)
+      end
+
+      # The right password is not tried any more either: the answer would confirm it.
+      user
+      |> user_conn()
+      |> TotpController.enable(%{"password" => @password, "totp_code" => invalid_code(secret)})
+      |> json_response(429)
+
+      refute Accounts.get_user(user.id).totpEnabled
+    end
+
+    test "password guesses at enable and at disable share one budget", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      user = Accounts.get_user(user.id)
+
+      for _ <- 1..5 do
+        user
+        |> user_conn()
+        |> TotpController.enable(%{"password" => "guess", "totp_code" => current_code(secret)})
+        |> json_response(401)
+      end
+
+      user
+      |> user_conn()
+      |> TotpController.disable(%{"password" => "guess", "totp_code" => current_code(secret)})
+      |> json_response(429)
     end
   end
 
@@ -330,7 +457,7 @@ defmodule TermelixWeb.TotpTest do
       resp =
         reloaded
         |> user_conn()
-        |> TotpController.enable(%{"totp_code" => current_code(secret)})
+        |> TotpController.enable(%{"password" => @password, "totp_code" => current_code(secret)})
         |> json_response(200)
 
       assert resp["message"] == "TOTP enabled successfully"
@@ -340,6 +467,73 @@ defmodule TermelixWeb.TotpTest do
     test "POST enable without a code is a 400", %{user: user} do
       resp = user |> user_conn() |> TotpController.enable(%{}) |> json_response(400)
       assert resp["error"] == "TOTP code is required"
+    end
+
+    test "POST enable without a password is a 400", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      reloaded = Accounts.get_user(user.id)
+
+      resp =
+        reloaded
+        |> user_conn()
+        |> TotpController.enable(%{"totp_code" => current_code(secret)})
+        |> json_response(400)
+
+      assert resp["error"] == "Password is required"
+    end
+
+    test "POST enable with a wrong password is a 401", %{user: user} do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      reloaded = Accounts.get_user(user.id)
+
+      resp =
+        reloaded
+        |> user_conn()
+        |> TotpController.enable(%{"password" => "nope", "totp_code" => current_code(secret)})
+        |> json_response(401)
+
+      assert resp["error"] == "Incorrect password"
+    end
+
+    test "POST enable revokes the user's other sessions but keeps the current one", %{
+      user: user
+    } do
+      {:ok, %{secret: secret}} = Totp.setup(user)
+      reloaded = Accounts.get_user(user.id)
+
+      {:ok, _current_token, current_session} =
+        Accounts.create_session(reloaded, "web", "current", 3600)
+
+      {:ok, _other_token, other_session} =
+        Accounts.create_session(reloaded, "web", "other", 3600)
+
+      conn =
+        reloaded
+        |> user_conn()
+        |> Plug.Conn.assign(:jwt_claims, %{"sessionId" => current_session.id})
+
+      resp =
+        conn
+        |> TotpController.enable(%{"password" => @password, "totp_code" => current_code(secret)})
+        |> json_response(200)
+
+      assert resp["message"] == "TOTP enabled successfully"
+      assert Sessions.get(current_session.id).id == current_session.id
+      refute Sessions.get(other_session.id)
+    end
+
+    test "a user with no password enables with the code alone", %{} do
+      oidc_user = insert_oidc_user()
+      {:ok, %{secret: secret}} = Totp.setup(oidc_user)
+      oidc_user = Accounts.get_user(oidc_user.id)
+
+      resp =
+        oidc_user
+        |> user_conn()
+        |> TotpController.enable(%{"totp_code" => current_code(secret)})
+        |> json_response(200)
+
+      assert resp["message"] == "TOTP enabled successfully"
     end
 
     test "POST disable with a wrong password is a 401", %{user: user} do
@@ -440,7 +634,10 @@ defmodule TermelixWeb.TotpTest do
   defp enable_totp!(user) do
     {:ok, %{secret: secret}} = Totp.setup(user)
     past = System.os_time(:second) - 60
-    {:ok, backup_codes} = Totp.enable(Accounts.get_user(user.id), code_at(secret, past), past)
+
+    {:ok, backup_codes} =
+      Totp.enable(Accounts.get_user(user.id), @password, code_at(secret, past), past)
+
     {Accounts.get_user(user.id), secret, backup_codes}
   end
 
@@ -476,5 +673,35 @@ defmodule TermelixWeb.TotpTest do
     build_conn()
     |> Plug.Conn.assign(:current_user_id, user.id)
     |> Plug.Conn.assign(:current_user, user)
+  end
+
+  # An OIDC/external account: no password to step up with, exempted from `enable/4`'s
+  # password check exactly as `disable/4` already exempts one (`totp.ex` moduledoc). Needs
+  # its own DEK provisioned (`Oidc.find_or_create_user/2` does this for the real flow) —
+  # without one, `Totp.setup/1`'s encrypted write has nothing to seal under.
+  # What `OidcController` writes when an admin links an identity to a password account.
+  defp link_oidc!(%User{} = user) do
+    user
+    |> Ecto.Changeset.change(
+      isOidc: true,
+      oidcIdentifier: "sub-#{System.unique_integer([:positive])}"
+    )
+    |> Repo.update!()
+  end
+
+  defp insert_oidc_user do
+    user =
+      Repo.insert!(%User{
+        id: Id.generate(),
+        username: "oidc-#{System.unique_integer([:positive])}",
+        passwordHash: "",
+        isAdmin: false,
+        isOidc: true,
+        oidcIdentifier: "sub-#{System.unique_integer([:positive])}",
+        scopes: "openid email profile"
+      })
+
+    Termelix.Crypto.UserKeyManager.create_user_dek(user.id)
+    user
   end
 end

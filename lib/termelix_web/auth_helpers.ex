@@ -26,6 +26,38 @@ defmodule TermelixWeb.AuthHelpers do
     end
   end
 
+  @doc """
+  Start the session for a completed login and set the `jwt` cookie. The lifetime comes from
+  `Termelix.Accounts.issue_login_session/4`. Returns `{conn, token}` so the caller can add the
+  token to the body of a native client.
+  """
+  @spec start_session(Plug.Conn.t(), Termelix.Schema.User.t(), boolean()) ::
+          {Plug.Conn.t(), String.t()}
+  def start_session(conn, user, remember_me) do
+    {device_type, device_info} = device(conn)
+
+    {:ok, token, ttl_seconds} =
+      Termelix.Accounts.issue_login_session(user, device_type, device_info, remember_me)
+
+    {put_jwt_cookie(conn, token, ttl_seconds), token}
+  end
+
+  @doc """
+  The login answer when the `totp_required` rule applies and the user has no TOTP yet: no
+  session and no cookie, only an enrol-only token for `POST /users/totp/enrol/setup` and
+  `/enrol/enable`. The shape follows the `requires_totp` body.
+  """
+  @spec totp_enrol_response(Plug.Conn.t(), Termelix.Schema.User.t(), boolean()) ::
+          Plug.Conn.t()
+  def totp_enrol_response(conn, user, remember_me) do
+    Phoenix.Controller.json(conn, %{
+      success: true,
+      requires_totp_setup: true,
+      temp_token: Termelix.Accounts.totp_enrol_token(user),
+      rememberMe: remember_me
+    })
+  end
+
   @doc "Set the httpOnly `jwt` cookie with the original's options (`max_age` in seconds)."
   @spec put_jwt_cookie(Plug.Conn.t(), String.t(), non_neg_integer()) :: Plug.Conn.t()
   def put_jwt_cookie(conn, token, max_age_seconds) do

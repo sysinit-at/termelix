@@ -18,10 +18,20 @@ defmodule Termelix.Tmux.Activity do
     * `:finished` — the command ended and the shell is back, with the last exit status 0.
     * `:crashed` — same, non-zero.
 
+  ## Ground truth, when we have it
+
+  The heuristic below reads a pane from the OUTSIDE and so cannot separate an agent mid-task from
+  one done-and-waiting — both are a live process burning no CPU. When the agent CLI's own hooks
+  have told us (`observation.hook`), that fact outranks every screen rule: it is checked first,
+  and it carries an `:agent_phase` alongside the ordinary `:state`. Crucially `:ready` ("the turn
+  ended") maps to `:state: :working`, not a new enum value — the readiness rides only on
+  `:agent_phase`, so nothing downstream that switches on `:state` has to learn a seventh case.
+
   ## Why it is pure
 
   `classify/1` takes a plain observation and returns a verdict plus its evidence. No SSH, no
-  clock, no cache. Every rule below is a judgement call about someone's terminal, and judgement
+  clock, no cache — the hook's FRESHNESS is judged by the watcher, which only passes a `:hook` it
+  still trusts. Every rule below is a judgement call about someone's terminal, and judgement
   calls need to be arguable in a test rather than discovered on a live host — a classifier that
   can only be exercised by connecting to a machine is a classifier nobody will change.
 
@@ -49,12 +59,22 @@ defmodule Termelix.Tmux.Activity do
           optional(:cpu_delta) => number() | nil,
           optional(:screen_tail) => String.t() | nil,
           optional(:hash_stable?) => boolean() | nil,
-          optional(:last_exit_status) => integer() | nil
+          optional(:last_exit_status) => integer() | nil,
+          optional(:hook) => %{phase: agent_phase(), tool: String.t() | nil} | nil
         }
 
   @type state :: :idle | :running | :working | :awaiting_input | :finished | :crashed
 
-  @type verdict :: %{state: state(), evidence: [String.t()], confidence: :high | :medium | :low}
+  @typedoc "The agent lifecycle phase a hook reported, riding alongside `:state`. `nil` when the
+  verdict came from the heuristic, not a hook."
+  @type agent_phase :: :working | :awaiting_approval | :ready | :crashed | nil
+
+  @type verdict :: %{
+          state: state(),
+          evidence: [String.t()],
+          confidence: :high | :medium | :low,
+          agent_phase: agent_phase()
+        }
 
   # Above this, a process is doing arithmetic rather than waiting.
   @cpu_busy_threshold 1.0
@@ -76,11 +96,18 @@ defmodule Termelix.Tmux.Activity do
     shell? = shell?(observation, argv)
 
     cond do
-      # A prompt outranks everything, INCLUDING a busy CPU. A tool that spins while it waits for
-      # an answer (a spinner, a redraw loop) is still waiting for an answer, and the whole point
-      # of this verdict is that somebody has to be told.
+      # Ground truth outranks everything. A hook fired ON the lifecycle transition, so it knows
+      # what the heuristic can only guess — above all, that a live-but-idle process is a turn
+      # that ENDED (`:ready`) rather than one still working. Freshness is the watcher's job (it
+      # only passes a `:hook` it still trusts); this branch only checks shape.
+      hook = valid_hook(observation) ->
+        hook_verdict(hook)
+
+      # A prompt outranks everything else, INCLUDING a busy CPU. A tool that spins while it waits
+      # for an answer (a spinner, a redraw loop) is still waiting for an answer, and the whole
+      # point of this verdict is that somebody has to be told.
       prompt = detect_prompt(tail) ->
-        %{state: :awaiting_input, evidence: [prompt], confidence: :high}
+        %{state: :awaiting_input, evidence: [prompt], confidence: :high, agent_phase: nil}
 
       shell? ->
         classify_shell(Map.get(observation, :last_exit_status))
@@ -95,7 +122,7 @@ defmodule Termelix.Tmux.Activity do
   end
 
   def classify(_observation),
-    do: %{state: :idle, evidence: ["no observation"], confidence: :low}
+    do: %{state: :idle, evidence: ["no observation"], confidence: :low, agent_phase: nil}
 
   @doc """
   Whether a transition is worth telling a human about.
@@ -117,19 +144,92 @@ defmodule Termelix.Tmux.Activity do
   @spec states() :: [state()]
   def states, do: [:idle, :running, :working, :awaiting_input, :finished, :crashed]
 
+  # --- hooks ------------------------------------------------------------------
+
+  # Shape-only. Freshness is not checked here — the watcher decides how long a hook is trusted and
+  # simply omits `:hook` once it is stale (see `Termelix.Tmux.HookState`), so this stays pure and
+  # clockless like the rest of the module.
+  defp valid_hook(observation) do
+    case Map.get(observation, :hook) do
+      %{phase: phase} = hook when phase in [:working, :awaiting_approval, :ready, :crashed] ->
+        hook
+
+      _ ->
+        nil
+    end
+  end
+
+  # The mapping's crux: `:ready` maps to `:state: :working`, NOT a new enum value. "The turn
+  # ended and the agent is waiting" is not a state the heuristic, `notable?/2`, `states/0` or the
+  # SPA string classifier know about, and adding one would ripple through all of them. The fact
+  # rides entirely on `:agent_phase` and its own transition. Likewise `:awaiting_approval` maps
+  # to `:awaiting_input` so the fast-poll ladder, the inbox and `wait` react exactly as they do
+  # for a detected prompt — the ground-truth distinctness lives in `:agent_phase`.
+  defp hook_verdict(%{phase: :awaiting_approval} = hook),
+    do: %{
+      state: :awaiting_input,
+      agent_phase: :awaiting_approval,
+      evidence: hook_evidence("agent hook: awaiting approval", hook),
+      confidence: :high
+    }
+
+  defp hook_verdict(%{phase: :working} = hook),
+    do: %{
+      state: :working,
+      agent_phase: :working,
+      evidence: hook_evidence("agent hook: working", hook),
+      confidence: :high
+    }
+
+  defp hook_verdict(%{phase: :ready}),
+    do: %{
+      state: :working,
+      agent_phase: :ready,
+      evidence: ["agent hook: turn ended, ready"],
+      confidence: :high
+    }
+
+  defp hook_verdict(%{phase: :crashed} = hook),
+    do: %{
+      state: :crashed,
+      agent_phase: :crashed,
+      evidence: hook_evidence("agent hook: crashed", hook),
+      confidence: :high
+    }
+
+  defp hook_evidence(base, %{tool: tool}) when is_binary(tool) and tool != "",
+    do: [base <> " (#{tool})"]
+
+  defp hook_evidence(base, _hook), do: [base]
+
   # --- shell vs process -------------------------------------------------------
 
   defp classify_shell(nil),
-    do: %{state: :idle, evidence: ["shell prompt, no command"], confidence: :medium}
+    do: %{
+      state: :idle,
+      evidence: ["shell prompt, no command"],
+      confidence: :medium,
+      agent_phase: nil
+    }
 
   defp classify_shell(0),
-    do: %{state: :finished, evidence: ["shell prompt, last exit 0"], confidence: :high}
+    do: %{
+      state: :finished,
+      evidence: ["shell prompt, last exit 0"],
+      confidence: :high,
+      agent_phase: nil
+    }
 
   defp classify_shell(status) when is_integer(status),
-    do: %{state: :crashed, evidence: ["shell prompt, last exit #{status}"], confidence: :high}
+    do: %{
+      state: :crashed,
+      evidence: ["shell prompt, last exit #{status}"],
+      confidence: :high,
+      agent_phase: nil
+    }
 
   defp classify_shell(_other),
-    do: %{state: :idle, evidence: ["shell prompt"], confidence: :low}
+    do: %{state: :idle, evidence: ["shell prompt"], confidence: :low, agent_phase: nil}
 
   defp classify_process(argv, cpu_delta, hash_stable?) do
     name = argv || "a process"
@@ -139,7 +239,8 @@ defmodule Termelix.Tmux.Activity do
         %{
           state: :running,
           evidence: ["#{name} using #{format_cpu(cpu_delta)}% CPU"],
-          confidence: :high
+          confidence: :high,
+          agent_phase: nil
         }
 
       # Alive, not burning CPU, and the screen has not changed between samples. That is the
@@ -150,11 +251,12 @@ defmodule Termelix.Tmux.Activity do
         %{
           state: :working,
           evidence: ["#{name} running, screen unchanged, no CPU"],
-          confidence: :medium
+          confidence: :medium,
+          agent_phase: nil
         }
 
       true ->
-        %{state: :working, evidence: ["#{name} running"], confidence: :low}
+        %{state: :working, evidence: ["#{name} running"], confidence: :low, agent_phase: nil}
     end
   end
 

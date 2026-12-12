@@ -2,10 +2,8 @@ defmodule Termelix.Redaction do
   @moduledoc """
   The single place that decides whether a key names a secret.
 
-  Sentry's built-in scrubber matches only `"password"`, `"passwd"` and `"secret"`, exactly
-  (`deps/sentry/lib/sentry/scrubber.ex:78`), so every secret name this app actually uses —
-  `key`, `keyPassword`, `sudoPassword`, `client_secret`, `token`, … — used to reach Sentry
-  verbatim in the request body of any 500. `scrub_body/1` is wired as the `:body_scrubber` of
+  Termelix adds its encrypted fields, transport credentials and free-form user input
+  to the SDK's defaults. `scrub_body/1` is wired as the `:body_scrubber` of
   `Sentry.PlugContext` in `lib/termelix_web/endpoint.ex`.
 
   Nothing here logs or inspects a value: secrets are replaced, never observed.
@@ -26,8 +24,18 @@ defmodule Termelix.Redaction do
   # Matching is EXACT on the normalized form (so `key` is a secret and `keyboard` is not), which
   # means a compound name has to be listed in full: `x-reauth-password` collapses to
   # `xreauthpassword`, not `password`, so it would sail past unlisted.
-  @extra_secret_keys ~w(client_secret bindPassword totp_code temp_token token ticket jwt
-                        DATABASE_KEY ENCRYPTION_KEY JWT_SECRET x-reauth-password)
+  # `code` covers two callers: the web-approval human code
+  # (`web_approval_controller.ex`'s `params["code"]`) — reproducing it is the whole
+  # phishing-resistant binding, so it must never leave this app in an error report — and the
+  # OIDC authorization code (`oidc_controller.ex`'s callback), a single-use bearer credential
+  # exchangeable for tokens.
+  # A Referer may repeat the entire sign-in URL. Free-form shell input, imported
+  # SSH config, file contents and notification URLs can all contain credentials.
+  @extra_secret_keys ~w(client_secret bindPassword totp_code temp_token token ticket jwt code
+                        verifier state passphrase accessToken refreshToken idToken apiKey
+                        command executeCommand text content config referer
+                        DATABASE_KEY ENCRYPTION_KEY JWT_SECRET x-reauth-password
+                        x-api-key x-ticket-secret x-internal-auth x-internal-auth-token)
 
   # Everything Sentry's own scrubbers would have caught, folded in at COMPILE TIME from its
   # constants rather than copied.
@@ -82,8 +90,7 @@ defmodule Termelix.Redaction do
   @doc """
   The request URL with every secret-named query parameter replaced by `"#{@placeholder}"`.
 
-  Shaped for `Sentry.PlugContext`'s `:url_scrubber`, which defaults to
-  `Sentry.Scrubber.scrub_url/1` — and that only knows `password`/`passwd`/`secret`. This app puts
+  Shaped for `Sentry.PlugContext`'s `:url_scrubber`. This app puts
   live credentials in the query string by design: the terminal WebSocket upgrade accepts the
   reusable account JWT as `?token=` and the scoped ticket as `?ticket=`
   (`docs/AUTH_HOST_CONTRACT.md`, `TermelixWeb.TerminalController`), because an in-WebView socket
@@ -93,7 +100,7 @@ defmodule Termelix.Redaction do
   """
   @spec scrub_url(Plug.Conn.t()) :: String.t()
   def scrub_url(%Plug.Conn{} = conn) do
-    url = Plug.Conn.request_url(conn)
+    url = conn |> Plug.Conn.request_url() |> Sentry.Scrubber.scrub_url()
 
     case String.split(url, "?", parts: 2) do
       [_base] ->
@@ -119,7 +126,10 @@ defmodule Termelix.Redaction do
   term is accepted so the same function can scrub a bare payload; unknown leaves pass through.
   """
   @spec scrub_body(term()) :: term()
-  def scrub_body(%Plug.Conn{params: params}), do: scrub_body(params)
+  def scrub_body(%Plug.Conn{params: %Plug.Conn.Unfetched{}}), do: %{}
+
+  def scrub_body(%Plug.Conn{params: params}),
+    do: params |> Sentry.Scrubber.scrub() |> scrub_body()
 
   # Params are unfetched when the failure happened before Plug.Parsers ran; report nothing
   # rather than the placeholder struct.

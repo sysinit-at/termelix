@@ -15,11 +15,51 @@ defmodule TermelixWeb.FileManagerController do
   """
   use Phoenix.Controller, formats: [:json]
 
+  import TermelixWeb.ControllerHelpers, only: [auth_session_id: 1]
+
+  alias Termelix.ConnectPolicy
+  alias Termelix.ConnectPolicy.StepUp, as: StepUpPolicy
   alias Termelix.FileManagerSessions
+  alias Termelix.Hosts
+  alias Termelix.Settings
   alias Termelix.SSH.Sftp
+  alias Termelix.StepUp
+
+  # The data calls. Each carries only `sessionId` (the host id) and opens its own pooled SFTP
+  # channel, so on a host the human connect policy guards they need proof that THIS auth session
+  # passed the gate: the open marker `connect` writes (see `sftp_policy/2`).
+  @data_actions [
+    :resolve_path,
+    :list_files,
+    :read_file,
+    :write_file,
+    :create_file,
+    :create_folder,
+    :delete_item,
+    :rename_item,
+    :move_item,
+    :upload_file_stream,
+    :download_file,
+    :download_file_stream
+  ]
+
+  plug :sftp_policy when action in @data_actions
 
   # Chunk size for streaming multipart uploads to the host (256 KB).
   @stream_chunk_size 262_144
+
+  # `Termelix.SSH.Pool` refuses a checkout with `:pool_exhausted` once `ConnSupervisor` is at its
+  # `max_children` bound, and that reached the browser inside the same `{:connect_failed, _}`
+  # envelope a rejected password uses: a 500 reading "SSH connection failed: pool_exhausted",
+  # which tells the operator their HOST is broken when nothing is wrong with it. 503 is the
+  # honest status — the node is temporarily unable to take the work, and the request is worth
+  # retrying — and the message says what makes it retryable.
+  #
+  # Wording constrained by `FileWindow.tsx`: a message containing "connection" or "established"
+  # is swallowed and replaced by the generic "check your connection to <host>" toast, which is
+  # the misdirection this exists to remove. Hence "SSH capacity" and not "SSH connections".
+  @pool_exhausted_message "Server at SSH capacity: too many hosts are in use at once. " <>
+                            "Close a file manager or terminal you are not using and retry."
 
   # --- session lifecycle (connect / status / keepalive / disconnect) ----------
   #
@@ -44,8 +84,10 @@ defmodule TermelixWeb.FileManagerController do
 
     with {:ok, session_id} <- non_empty(session_id),
          {:ok, host_id} <- connect_host_id(params, session_id),
+         {:ok, gated_host} <- connect_policy(conn, host_id),
          {:ok, _stat} <- Sftp.stat(host_id, user_id, "/") do
       FileManagerSessions.register(session_id, user_id)
+      if gated_host, do: StepUp.mark_open(user_id, auth_session_id(conn), gated_host.id)
 
       logs =
         logs ++ [log_entry("success", "sftp_connected", "SFTP session established successfully")]
@@ -65,10 +107,18 @@ defmodule TermelixWeb.FileManagerController do
         logs = logs ++ [log_entry("error", "sftp_connecting", "Host not found")]
         conn |> put_status(404) |> json(%{error: "Host not found", connectionLogs: logs})
 
+      {:error, {:connect_policy, answer}} ->
+        body = ConnectPolicy.error_body(answer)
+        logs = logs ++ [log_entry("error", "sftp_connecting", body.error)]
+
+        conn
+        |> put_status(ConnectPolicy.status(answer))
+        |> json(Map.put(body, :connectionLogs, logs))
+
       {:error, reason} ->
-        message = "SSH connection failed: #{format_reason(connect_reason(reason))}"
+        {status, message} = connect_failure(reason)
         logs = logs ++ [log_entry("error", "sftp_error", message)]
-        conn |> put_status(500) |> json(%{error: message, connectionLogs: logs})
+        conn |> put_status(status) |> json(%{error: message, connectionLogs: logs})
     end
   end
 
@@ -132,13 +182,42 @@ defmodule TermelixWeb.FileManagerController do
   # GET /ssh/file_manager/ssh/listFiles?sessionId=<hostId>&path=<path>
   def list_files(conn, params) do
     with {:ok, host_id} <- require_session(params),
-         path <- Map.get(params, "path", "/"),
+         {:ok, path} <- optional_string(params, "path", "/", "File path is required"),
          {:ok, result} <- Sftp.list_directory(host_id, conn.assigns.current_user_id, path) do
       json(conn, result)
     else
       {:error, :missing_session} -> error(conn, 400, "Session ID is required")
+      {:error, {:missing_field, message}} -> error(conn, 400, message)
       {:error, :not_found} -> error(conn, 404, "Directory not found")
       {:error, reason} -> respond_error(conn, reason)
+    end
+  end
+
+  # GET /ssh/file_manager/ssh/resolvePath?sessionId=<hostId>&path=<path>
+  #
+  # The SPA (`resolveSSHPath`) sends `~` and `$` paths here before listing, and opens a host
+  # without a `defaultPath` at `~`, the login directory. Answers `{resolvedPath}`. Ownership is
+  # checked by `Sftp` exactly as for `listFiles`. An absent `path` means the home directory.
+  def resolve_path(conn, params) do
+    with {:ok, host_id} <- require_session(params),
+         {:ok, path} <- optional_string(params, "path", "", "Path must be a string"),
+         {:ok, result} <- Sftp.resolve_path(host_id, conn.assigns.current_user_id, path) do
+      json(conn, result)
+    else
+      {:error, :missing_session} ->
+        error(conn, 400, "Session ID is required")
+
+      {:error, {:missing_field, message}} ->
+        error(conn, 400, message)
+
+      {:error, :not_found} ->
+        error(conn, 404, "Path not found")
+
+      {:error, :unsupported_variable} ->
+        error(conn, 400, "Only ~ and $HOME can be resolved. Type the full path instead.")
+
+      {:error, reason} ->
+        respond_error(conn, reason)
     end
   end
 
@@ -174,12 +253,19 @@ defmodule TermelixWeb.FileManagerController do
     end
   end
 
-  # POST /ssh/file_manager/ssh/writeFile  body {sessionId, path, content, ...}
+  # POST /ssh/file_manager/ssh/writeFile  body {sessionId, path, content, encoding?, ...}
   def write_file(conn, params) do
     with {:ok, host_id} <- require_session(params),
          {:ok, path} <- require_string(params, "path", "File path is required"),
          {:ok, content} <- require_content(params),
-         {:ok, result} <- Sftp.write_file(host_id, conn.assigns.current_user_id, path, content) do
+         {:ok, result} <-
+           Sftp.write_file(
+             host_id,
+             conn.assigns.current_user_id,
+             path,
+             content,
+             optional_encoding(params)
+           ) do
       json(conn, result)
     else
       {:error, :missing_session} -> error(conn, 400, "Session ID is required")
@@ -348,6 +434,28 @@ defmodule TermelixWeb.FileManagerController do
   # The host to probe at connect: an explicit numeric `hostId`, else the numeric
   # `sessionId` (the SPA sets sessionId to `host.id.toString()`). `Sftp.stat/3` resolves
   # ownership + decryption, so an unknown/unowned host surfaces as `:host_not_found`.
+  # The human connect policy at file-manager open. `{:ok, host}` when the step-up provider guards
+  # this host (so `connect` records the open marker), `{:ok, nil}` when it does not or the host is
+  # not the caller's (then `Sftp.stat/3` answers "Host not found" exactly as before).
+  defp connect_policy(conn, host_id) do
+    with true <- Settings.human_step_up_enabled?(),
+         %{} = host <- Hosts.get_for_user(host_id, conn.assigns.current_user_id) do
+      case ConnectPolicy.check(conn.assigns.current_user, host, :sftp,
+             auth_session_id: auth_session_id(conn)
+           ) do
+        :ok -> {:ok, if(StepUpPolicy.applies?(host), do: host)}
+        answer -> {:error, {:connect_policy, answer}}
+      end
+    else
+      _ -> {:ok, nil}
+    end
+  end
+
+  # Data calls on a guarded host: see `TermelixWeb.SftpPolicy`. For `uploadFileStream` the
+  # `:upload` pipeline has already run the same check before the file part was read, which wrote
+  # the open marker, so this second pass is a marker renewal.
+  defp sftp_policy(conn, _opts), do: TermelixWeb.SftpPolicy.check(conn)
+
   defp connect_host_id(params, session_id) do
     case params["hostId"] do
       id when is_integer(id) -> {:ok, id}
@@ -367,10 +475,20 @@ defmodule TermelixWeb.FileManagerController do
   # shape minus id/timestamp).
   defp log_entry(type, stage, message), do: %{type: type, stage: stage, message: message}
 
-  # Unwrap the Sftp error envelopes into the underlying reason for the 500 message.
+  # Unwrap the Sftp error envelopes into the underlying reason for the failure message.
   defp connect_reason({:connect_failed, reason}), do: reason
   defp connect_reason({:sftp, reason}), do: reason
   defp connect_reason(reason), do: reason
+
+  # The connect probe's own funnel. It builds its message before the status (the connection log
+  # the SPA renders carries the same text), so the capacity split happens here rather than in
+  # `respond_error/2` — same rule, two call shapes.
+  defp connect_failure(reason) do
+    case connect_reason(reason) do
+      :pool_exhausted -> {503, @pool_exhausted_message}
+      other -> {500, "SSH connection failed: #{format_reason(other)}"}
+    end
+  end
 
   # `sessionId` is the host id; require it non-empty.
   defp require_session(params) do
@@ -388,6 +506,17 @@ defmodule TermelixWeb.FileManagerController do
     end
   end
 
+  # Like `require_string/3`, but the key is optional: an absent key falls back to `default`.
+  # `path[]=x` (a query param sent as a bracketed list) still parses, just as a list instead
+  # of a binary — without this check that reached `String.to_charlist/1` downstream and
+  # raised a `FunctionClauseError` instead of the 400 every other malformed param gets.
+  defp optional_string(params, key, default, message) do
+    case Map.get(params, key, default) do
+      s when is_binary(s) -> {:ok, s}
+      _ -> {:error, {:missing_field, message}}
+    end
+  end
+
   # Mirrors Node's `content === undefined` guard: a present-but-empty string is allowed, an
   # absent key is not.
   defp require_content(params) do
@@ -395,6 +524,15 @@ defmodule TermelixWeb.FileManagerController do
       {:ok, params["content"]}
     else
       {:error, {:missing_field, "File content is required"}}
+    end
+  end
+
+  # No current client sends this — writes fall back to `Sftp.write_file/5`'s sniffing
+  # heuristic — but a caller that knows which it means can say so explicitly instead.
+  defp optional_encoding(params) do
+    case params["encoding"] do
+      s when is_binary(s) -> s
+      _ -> nil
     end
   end
 
@@ -436,6 +574,15 @@ defmodule TermelixWeb.FileManagerController do
     do: error(conn, 400, "SSH connection not established")
 
   defp respond_error(conn, :permission_denied), do: error(conn, 403, "Permission denied")
+
+  # Capacity, not a broken host — see `@pool_exhausted_message`. Both shapes are matched because
+  # the envelope depends on where the checkout was refused: `Termelix.SSH.Sftp` wraps a failed
+  # `Pool.checkout/2` in `{:connect_failed, _}`, while a bare reason reaches the catch-all below,
+  # where it would be reported as an "SFTP error" against a host that never saw a request.
+  defp respond_error(conn, {:connect_failed, :pool_exhausted}),
+    do: error(conn, 503, @pool_exhausted_message)
+
+  defp respond_error(conn, :pool_exhausted), do: error(conn, 503, @pool_exhausted_message)
 
   defp respond_error(conn, {:connect_failed, reason}),
     do: error(conn, 500, "SSH connection failed: #{format_reason(reason)}")

@@ -258,15 +258,11 @@ defmodule Termelix.SSH.Client do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
+  # Detached and bounded rather than a direct `:ssh.close/1` call — see `Termelix.SSH.Close`
+  # for why: a half-open connection's close can block forever, and this runs from
+  # `terminate/2` where that would wedge the process's own shutdown.
   @impl true
-  def terminate(_reason, %{conn: conn}) when is_pid(conn) do
-    :ssh.close(conn)
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
-  end
-
+  def terminate(_reason, %{conn: conn}) when is_pid(conn), do: Termelix.SSH.Close.bounded(conn)
   def terminate(_reason, _state), do: :ok
 
   @doc """
@@ -355,7 +351,7 @@ defmodule Termelix.SSH.Client do
   # --- connection -----------------------------------------------------------
 
   defp connect(opts) do
-    host = String.to_charlist(opts.host)
+    host = ConnectOpts.dial_host(opts.host)
     port = opts.port
 
     # `:interactive` is the profile that adds TCP keepalive and withholds the `idle_time`

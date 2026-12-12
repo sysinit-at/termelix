@@ -10,13 +10,16 @@ import Config
 config :termelix,
   ecto_repos: [Termelix.Repo],
   generators: [timestamp_type: :utc_datetime],
-  # Outbound GitHub release/update checks. Off until a public repo for this port exists —
-  # flip to true then; the endpoints degrade to their local-only shapes meanwhile.
+  # Outbound GitHub release checks are opt-in for self-hosted installations.
   update_check_enabled: false
 
 # Error reporting is opt-in: every event passes through the ErrorReporting gate, which
 # drops it unless an admin has enabled reporting (persisted setting; see that module).
-config :sentry, before_send: {Termelix.ErrorReporting, :before_send}
+# Sentry also scrubs query_params/path_params on captured connections independently
+# of the request body and URL callbacks in the endpoint.
+config :sentry,
+  before_send: {Termelix.ErrorReporting, :before_send},
+  scrubber: [param_keys: ~w(ticket verifier code state passphrase command content text config)]
 
 # SQLite concurrency: WAL lets readers run alongside the single writer, and a busy timeout
 # makes pool connections wait instead of erroring during the migrate-on-boot race.
@@ -50,6 +53,40 @@ config :logger, :default_formatter,
 
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
+
+# Request params are logged at :debug. Phoenix filters a param whose NAME CONTAINS one of these
+# terms, case-sensitive, so each term is listed in both casings: "password" alone misses
+# `keyPassword` and `sudoPassword`, "key" alone misses `privateKey`. The default was only
+# ["password"], so a private key in a host or credential body reached the dev log. Harmless
+# names such as `keyType` or `forceKeyboardInteractive` are filtered too, on purpose.
+config :phoenix, :filter_parameters, [
+  "password",
+  "Password",
+  "passphrase",
+  "Passphrase",
+  "key",
+  "Key",
+  "secret",
+  "Secret",
+  "token",
+  "Token",
+  "ticket",
+  "Ticket",
+  "verifier",
+  "Verifier",
+  "state",
+  "command",
+  "Command",
+  "content",
+  "text",
+  "config",
+  "code",
+  "Code",
+  "jwt",
+  "Jwt",
+  "cert",
+  "Cert"
+]
 
 # Import environment specific config. This must remain at the bottom
 # of this file so it overrides the configuration defined above.

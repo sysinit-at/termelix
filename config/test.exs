@@ -14,6 +14,9 @@ config :termelix, Termelix.Repo,
   # sub-second, so the serialization cost is negligible. The generous busy_timeout is a
   # belt-and-suspenders ceiling for any residual lock wait.
   pool_size: 1,
+  # A burst of async sandbox checkouts queues behind the single owner on busy CI hosts.
+  queue_target: 5_000,
+  queue_interval: 5_000,
   busy_timeout: 30_000,
   pool: Ecto.Adapters.SQL.Sandbox
 
@@ -21,7 +24,7 @@ config :termelix, Termelix.Repo,
 # you can enable the server option below.
 config :termelix, TermelixWeb.Endpoint,
   http: [ip: {127, 0, 0, 1}, port: 4002],
-  secret_key_base: "vZ8JeRjkKEb5vlA513W9ahlQ8gHnrm3SxehRbz7t2eT7Reoc0VgAW1lmrZ0cYzNK",
+  secret_key_base: String.duplicate("local-test-only-", 6),
   server: false
 
 # Print only warnings and errors during test
@@ -34,4 +37,5 @@ config :phoenix, :plug_init_mode, :runtime
 config :phoenix,
   sort_verified_routes_query_params: true
 
-config :termelix, data_dir: Path.expand("../priv/tmp/test-data", __DIR__)
+# Local Mix releases copy priv/ in full. Keep generated keys and recordings outside it.
+config :termelix, data_dir: Path.expand("../tmp/test-data", __DIR__)

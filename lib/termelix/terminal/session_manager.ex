@@ -25,15 +25,42 @@ defmodule Termelix.Terminal.SessionManager do
   simply opened. A refusal is the honest answer, it self-heals (detached sessions expire on
   the usual timer), and since P4 the remote tmux session outlives the refusal anyway, so
   nothing is lost by declining to create an eleventh attachment.
+
+  ## A refusal that says so
+
+  Two different caps refuse here and they are not the same fact: `:session_limit` is THIS
+  ACCOUNT holding ten sessions, `:max_children` is the NODE at the 200 the
+  `Termelix.Terminal.SessionSupervisor` allows (application.ex). One is fixed by the user
+  closing a tab, the other only by the operator. Both used to leave through the same
+  `{:error, reason}` and neither was recorded anywhere, so a node sitting at its bound looked
+  exactly like a node with a bug. Both refusals here now emit `[:termelix, :overload]` and log,
+  and the atoms stay distinct so the socket can word the refusal for the right audience.
+
+  "Both refusals here", not every cap in the node: the only other emitter is
+  `Termelix.SSH.Pool` when the connection pool is full. The tunnel, tmux-watcher, control-mode
+  and reachability supervisors have caps of their own and are still silent when they fire, so
+  an absent `[:termelix, :overload]` is not evidence that nothing was refused.
+
+  ## Creation is serialized, everything else isn't
+
+  `create/4` reads the cap here and only registers the new session inside `Session.init/1`,
+  after `DynamicSupervisor.start_child/2` returns — reading the count and reserving a slot are
+  two different moments. A burst of concurrent connects from one user could all read the same
+  under-cap count before any of them registered, and all pass. `Termelix.Terminal.SessionGate`
+  closes that window by serializing the check-then-start through one process; every other
+  operation here (`lookup/2`, `list_user_sessions/1`, `stop_user_sessions/1`) still reads the
+  Registry directly and is unaffected by it.
   """
 
   require Logger
 
-  alias Termelix.Terminal.Session
-  alias Termelix.Id
+  alias Termelix.Terminal.{Session, SessionGate}
 
   @registry Termelix.Terminal.Registry
   @max_sessions_per_user 10
+  # Margin above Session's own @stop_timeout_ms (5 s) — the worst case a single session's
+  # `stop/1` takes before its :kill fallback lands — plus room for scheduler overhead.
+  @stop_all_timeout_ms 6_000
 
   @doc "Sessions one user may hold at once."
   @spec max_sessions_per_user() :: pos_integer()
@@ -42,34 +69,14 @@ defmodule Termelix.Terminal.SessionManager do
   @doc """
   Create a session for a user/host. `{:ok, session_id, pid}`, or `{:error, :session_limit}`
   when the user is already at `max_sessions_per_user/0`.
+
+  Delegates to `Termelix.Terminal.SessionGate`, which serializes the cap check and the start
+  that follows it — see the moduledoc.
   """
   @spec create(String.t(), integer(), String.t(), map(), keyword()) ::
           {:ok, String.t(), pid()} | {:error, term()}
   def create(user_id, host_id, host_name, conn_opts, opts \\ []) do
-    with :ok <- check_user_cap(user_id) do
-      id = Id.generate()
-
-      spec =
-        {Session,
-         %{
-           id: id,
-           user_id: user_id,
-           host_id: host_id,
-           host_name: host_name,
-           conn_opts: conn_opts,
-           # Recording, when the caller asked for it. Carried here rather than inside
-           # `conn_opts` because `conn_opts` is what goes to `:ssh` — putting a DEK-derived key
-           # in it would mean a transcript key travelling through every connection builder and
-           # into the pool key.
-           record: Keyword.get(opts, :record)
-         }}
-
-      case DynamicSupervisor.start_child(Termelix.Terminal.SessionSupervisor, spec) do
-        {:ok, pid} -> {:ok, id, pid}
-        {:error, {reason, _child}} -> {:error, reason}
-        {:error, reason} -> {:error, reason}
-      end
-    end
+    SessionGate.create(user_id, host_id, host_name, conn_opts, opts)
   end
 
   @doc "Look up a session pid by id, verifying ownership. Returns pid or nil."
@@ -77,6 +84,18 @@ defmodule Termelix.Terminal.SessionManager do
   def lookup(session_id, user_id) do
     case Registry.lookup(@registry, session_id) do
       [{pid, %{user_id: ^user_id}}] -> pid
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Like `lookup/2`, with the session's registry value: `{pid, meta}` or nil. `meta` carries
+  `:host_id` and `:auth_session_id` (the `sessions` row that opened it, or nil).
+  """
+  @spec lookup_meta(String.t(), String.t()) :: {pid(), map()} | nil
+  def lookup_meta(session_id, user_id) do
+    case Registry.lookup(@registry, session_id) do
+      [{pid, %{user_id: ^user_id} = meta}] -> {pid, meta}
       _ -> nil
     end
   end
@@ -115,20 +134,56 @@ defmodule Termelix.Terminal.SessionManager do
   @spec stop_user_sessions(String.t()) :: non_neg_integer()
   def stop_user_sessions(user_id) do
     sessions = list_user_sessions(user_id)
-    Enum.each(sessions, fn {_id, pid, _meta} -> Session.stop(pid) end)
 
+    # `Session.stop/1` can spend up to its own @stop_timeout_ms (5 s) on a wedged session
+    # before its :kill fallback lands. Stopping sequentially costs one of those per session;
+    # concurrently it costs one, total, regardless of how many the user has open — the same
+    # reasoning as `Termelix.SSH.Pool.close_user_conns/1`.
     if sessions != [] do
+      sessions
+      |> Task.async_stream(
+        fn {_id, pid, _meta} -> Session.stop(pid) end,
+        max_concurrency: length(sessions),
+        timeout: @stop_all_timeout_ms,
+        on_timeout: :kill_task
+      )
+      |> Stream.run()
+
       Logger.info("revocation: stopped #{length(sessions)} terminal session(s) for #{user_id}")
     end
 
     length(sessions)
   end
 
-  # Read from the registry values — no call into any session, so one session stuck in an SSH
-  # handshake cannot delay another user's connect.
-  defp check_user_cap(user_id) do
-    if length(list_user_sessions(user_id)) >= @max_sessions_per_user,
-      do: {:error, :session_limit},
-      else: :ok
+  @doc """
+  Stop the terminal sessions belonging to `user_id` that were opened by ONE auth session
+  (`auth_session_id`, a `sessions` row id), returning how many were stopped.
+
+  This is the data-plane half of *single-session* revocation (`Termelix.Revocation.revoke_session/2`),
+  distinct from `stop_user_sessions/1` above: revoking one of several sessions a user holds
+  ("log out this device") must not touch a shell another, still-valid session opened. `nil` is
+  refused rather than matched — a terminal session created before this field existed (or from a
+  caller with no auth session id, e.g. a test) also carries `auth_session_id: nil`, and a
+  `nil` argument here must never mass-match every one of them.
+  """
+  @spec stop_auth_session(String.t(), String.t() | nil) :: non_neg_integer()
+  def stop_auth_session(_user_id, nil), do: 0
+
+  def stop_auth_session(user_id, auth_session_id) do
+    sessions =
+      user_id
+      |> list_user_sessions()
+      |> Enum.filter(fn {_id, _pid, meta} -> meta.auth_session_id == auth_session_id end)
+
+    Enum.each(sessions, fn {_id, pid, _meta} -> Session.stop(pid) end)
+
+    if sessions != [] do
+      Logger.info(
+        "revocation: stopped #{length(sessions)} terminal session(s) for #{user_id} " <>
+          "(auth session #{auth_session_id})"
+      )
+    end
+
+    length(sessions)
   end
 end

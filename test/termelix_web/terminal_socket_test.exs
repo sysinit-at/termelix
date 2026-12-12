@@ -308,7 +308,12 @@ defmodule TermelixWeb.TerminalSocketTest do
         data: %{hostId: host.id, tmuxSession: "termelix-keepme", cols: 80, rows: 24}
       })
 
-    {:push, {:text, reply}, _state} = TerminalSocket.handle_in({resume, [opcode: :text]}, state)
+    # The session probe runs as a task; its answer arrives as a message (see
+    # `terminal_socket_resume_test.exs`).
+    {:ok, pending} = TerminalSocket.handle_in({resume, [opcode: :text]}, state)
+    ref = pending.pending_resume.ref
+    assert_receive {^ref, _probe} = answer, 30_000
+    {:push, {:text, reply}, _state} = TerminalSocket.handle_info(answer, pending)
 
     assert reply =~ "Failed to connect to host"
     # Still there. This is what fails if the reap is moved outside the `{:ok, false}` branch.
@@ -683,6 +688,9 @@ defmodule TermelixWeb.TerminalSocketTest do
 
       assert frames_text =~ ~s("type":"tmux_session_attached")
       assert frames_text =~ ~s("sessionName":"work")
+      # `connected` says so itself. A client that types into a new shell must not have to
+      # infer the shell from a frame that comes later in the batch.
+      assert connected_shell(frames) == "tmux"
 
       # The command was typed into the PTY (the echo daemon reflects it), and the session
       # records the tmux session name for sessionList frames.
@@ -802,6 +810,7 @@ defmodule TermelixWeb.TerminalSocketTest do
 
       refute frames_text =~ "tmux_session_attached"
       assert Session.info(state.session).tmuxSessionName == nil
+      assert connected_shell(frames) == "plain"
     end
 
     # The redeploy path, which is the whole reason P4 exists.
@@ -972,7 +981,116 @@ defmodule TermelixWeb.TerminalSocketTest do
     assert err =~ "Host not found"
   end
 
+  describe "a refused connect at a capacity cap" do
+    test "tells the user to close a session instead of showing them :session_limit", %{
+      user: user,
+      host: host
+    } do
+      # What this replaces: `describe/1` fell through to `inspect/1`, so an operator who had ten
+      # tabs open read "Failed to connect to host: :session_limit" — a BEAM atom, attributed to
+      # the host, which is neither the problem nor anything they can act on.
+      for i <- 1..Termelix.Terminal.SessionManager.max_sessions_per_user(),
+          do: register_fake_session(user.id, "cap-#{i}")
+
+      message = connect_error(user, host)
+
+      assert message =~ "terminal sessions open"
+      assert message =~ "close one you are not using"
+      refute message =~ "session_limit"
+
+      # The host was never dialled, so the frame must not send the reader to sshd.
+      refute message =~ "Failed to connect to host"
+    end
+
+    test "a full node says the SERVER is at capacity", %{user: user, host: host} do
+      # The other cap, and the distinction is the point: this user holds nothing, so "close one
+      # of your sessions" would be advice they cannot follow. Only an operator can clear this.
+      fill_supervisor(Termelix.Terminal.SessionSupervisor)
+
+      message = connect_error(user, host)
+
+      assert message =~ "terminal-session capacity"
+      assert message =~ "ask an operator"
+      refute message =~ "max_children"
+    end
+
+    test "capacity wording stays clear of the SPA's error classifiers", %{
+      user: user,
+      host: host
+    } do
+      # `error-policy.ts` classifies an error frame by matching its TEXT: "connection", "timeout"
+      # or "network" make it transient, "auth" near "failed" makes it fatal and poisons the tab
+      # for good. A capacity refusal is neither, and the only thing keeping it out of those
+      # buckets is the words chosen — so the words are asserted here rather than left to review.
+      for i <- 1..Termelix.Terminal.SessionManager.max_sessions_per_user(),
+          do: register_fake_session(user.id, "policy-#{i}")
+
+      lowered = user |> connect_error(host) |> String.downcase()
+
+      for word <- ~w(connection timeout network permission\ denied) do
+        refute lowered =~ word, "capacity refusal must not read as a #{word} failure"
+      end
+
+      refute lowered =~ "auth" and lowered =~ "failed"
+    end
+  end
+
   # --- helpers ---
+
+  # The `error` frame's message from a `connectToHost` that gets refused.
+  defp connect_error(user, host) do
+    {:ok, state} = TerminalSocket.init(%{user_id: user.id})
+    connect = json(%{type: "connectToHost", data: %{hostConfig: %{id: host.id}}})
+
+    {:push, {:text, err}, _state} = TerminalSocket.handle_in({connect, [opcode: :text]}, state)
+
+    assert %{"type" => "error", "message" => message} = Jason.decode!(err)
+    message
+  end
+
+  # A registry entry with no live session behind it: the per-user cap is decided from the
+  # registry values alone, so nothing has to answer a call.
+  defp register_fake_session(user_id, id) do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, _} =
+          Registry.register(Termelix.Terminal.Registry, id, %{
+            user_id: user_id,
+            host_id: 1,
+            host_name: "h",
+            created_at: System.system_time(:millisecond),
+            ready: true,
+            last_detached_at: System.system_time(:millisecond)
+          })
+
+        send(parent, :registered)
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive :registered, 1000
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
+
+  # Fill a DynamicSupervisor to its configured bound with throwaway children. Filling until it
+  # refuses (rather than starting exactly `max_children`) keeps this honest when the number in
+  # application.ex changes or another test is holding children.
+  defp fill_supervisor(supervisor) do
+    spec = %{id: :filler, start: {Agent, :start_link, [fn -> :filler end]}, restart: :temporary}
+
+    pids = start_fillers(supervisor, spec, [])
+    on_exit(fn -> Enum.each(pids, &DynamicSupervisor.terminate_child(supervisor, &1)) end)
+    pids
+  end
+
+  defp start_fillers(supervisor, spec, acc) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> start_fillers(supervisor, spec, [pid | acc])
+      {:error, :max_children} -> acc
+    end
+  end
 
   defp restore_data_dir(nil), do: Application.delete_env(:termelix, :data_dir)
   defp restore_data_dir(value), do: Application.put_env(:termelix, :data_dir, value)
@@ -1070,5 +1188,14 @@ defmodule TermelixWeb.TerminalSocketTest do
       {:ok, info} when is_list(info) -> :proplists.get_value(:port, info)
       {:ok, info} when is_map(info) -> Map.get(info, :port)
     end
+  end
+
+  # The `shell` field of the `connected` frame in a batch of pushed frames.
+  defp connected_shell(frames) do
+    frames
+    |> List.wrap()
+    |> Enum.map(fn {:text, t} -> Jason.decode!(t) end)
+    |> Enum.find(&(&1["type"] == "connected"))
+    |> Map.get("shell")
   end
 end

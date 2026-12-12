@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# tmx — drive Termelix tmux sessions from a shell or an agent.
+#
+# The CLI half of "both, over one core": every command here is one HTTP call to the same
+# `/agent` endpoints the MCP server uses, which are themselves the same `Termelix.Tmux.*`
+# modules the browser uses. There is no CLI-specific server code, so there is nothing for the
+# two to disagree about.
+#
+# A shell script rather than a compiled binary on purpose: it has to run wherever an agent
+# happens to be, it depends only on curl, and a user can read the whole thing before trusting
+# it with a key.
+#
+# Install it from the server it talks to, and check it:
+#   curl -fsSLO "$TERMELIX_URL/agent/tmx" && curl -fsSLO "$TERMELIX_URL/agent/tmx.sha256"
+#   sha256sum -c tmx.sha256 && chmod +x tmx      # macOS: shasum -a 256 -c tmx.sha256
+#
+#   export TERMELIX_URL=https://termelix.example.com
+#   export TERMELIX_TOKEN=tmx_...
+#
+#   tmx version                                  # the server version this copy came from
+#   tmx hosts
+#   tmx open <host-id> <session-name> [path]     # create or attach; prints the pane id
+#   tmx panes <host-id>
+#   tmx capture <host-id> <pane-id> [lines]
+#   tmx run <host-id> <pane-id> <command...>
+#   tmx keys <host-id> <pane-id> <text>
+#   tmx wait <host-id> <pane-id> [state[,state]] [timeout-seconds]
+#   tmx watch <host-id> <pane-id> <command...>   # run, wait, then show the screen
+#   tmx history [limit] [before]                 # this key's own recent actions, newest first
+#
+#   tmx --dry-run open|run|keys|watch ...        # say what would happen, do nothing
+#                                                # (or TMX_DRY_RUN=1)
+#
+# The whole loop, for an agent:
+#   pane=$(tmx open 1 claude-foobar /srv/foobar | jq -r .paneId)
+#   tmx watch 1 "$pane" 'make test'
+set -euo pipefail
+
+# The server version this copy was served with. `GET /agent/tmx` replaces "dev" with it, so
+# the checksum the server publishes is the checksum of exactly these bytes.
+TMX_VERSION="dev"
+
+# The header comment above, up to the first line that is not a comment.
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2; }
+
+# Credentials are checked per command, not at load: `tmx help` must work for someone who has
+# not been given a key yet, and telling them to set a token before they can read what the tool
+# does is exactly backwards.
+require_env() {
+  : "${TERMELIX_URL:?set TERMELIX_URL to your Termelix base URL}"
+  : "${TERMELIX_TOKEN:?set TERMELIX_TOKEN to an API key (tmx_...)}"
+}
+
+# `--fail-with-body` so a non-2xx still prints the server's `{"error":...}` — a CLI that
+# swallows the reason and exits 22 is a CLI whose users guess.
+curl_json() {
+  local method="$1" path="$2"
+  shift 2
+  curl -sS --fail-with-body -X "$method" \
+    -H "Authorization: Bearer ${TERMELIX_TOKEN}" \
+    -H "Content-Type: application/json" \
+    "${TERMELIX_URL}${path}" "$@"
+}
+
+# Pretty-print when jq is present, pass through when it is not. Never a hard dependency: the
+# whole point is to run wherever the agent is.
+emit() { if command -v jq >/dev/null 2>&1; then jq .; else cat; fi; }
+
+json_string() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -Rn --arg v "$1" '$v'
+  else
+    # Minimal, correct for the cases a shell can produce: quotes and backslashes.
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  fi
+}
+
+# `--dry-run` before the command, or TMX_DRY_RUN=1: write commands send `dryRun: true`, and the
+# server answers with what it would do (wouldRun, target, budget, approval, reasons) and does
+# nothing. A dry run never mints a web approval.
+dry_run="${TMX_DRY_RUN:-0}"
+if [ "${1:-}" = "--dry-run" ]; then
+  dry_run=1
+  shift
+fi
+
+# The JSON fragment a write command appends to its body.
+dry_field() { if [ "$dry_run" = "1" ]; then printf ',"dryRun":true'; fi; }
+
+cmd="${1:-}"
+[ -n "$cmd" ] || usage
+shift || true
+
+case "$cmd" in
+  help|-h|--help)
+    usage
+    ;;
+  version|--version)
+    echo "tmx ${TMX_VERSION}"
+    exit 0
+    ;;
+esac
+
+require_env
+
+case "$cmd" in
+  hosts)
+    curl_json GET /agent/hosts | emit
+    ;;
+
+  open)
+    host="${1:?usage: tmx open <host-id> <session-name> [path]}"
+    session="${2:?usage: tmx open <host-id> <session-name> [path]}"
+    path="${3:-}"
+    body="{\"session\":$(json_string "$session")"
+    [ -n "$path" ] && body="${body},\"path\":$(json_string "$path")"
+    body="${body}$(dry_field)}"
+    curl_json POST "/agent/hosts/${host}/sessions" -d "$body" | emit
+    ;;
+
+  panes)
+    host="${1:?usage: tmx panes <host-id>}"
+    curl_json GET "/agent/hosts/${host}/panes" | emit
+    ;;
+
+  capture)
+    host="${1:?usage: tmx capture <host-id> <pane-id> [lines]}"
+    pane="${2:?usage: tmx capture <host-id> <pane-id> [lines]}"
+    lines="${3:-200}"
+    # `--data-urlencode` with `--get`: a pane id starts with `%`, which is a percent-escape
+    # introducer in a query string. Interpolating `%53` raw made the server receive `S` and
+    # answer 400 — found by running the CLI against the real deployment, where the loop worked
+    # right up to the read.
+    curl_json GET "/agent/hosts/${host}/capture" \
+      --get --data-urlencode "paneId=${pane}" --data-urlencode "lines=${lines}" | emit
+    ;;
+
+  run)
+    host="${1:?usage: tmx run <host-id> <pane-id> <command...>}"
+    pane="${2:?usage: tmx run <host-id> <pane-id> <command...>}"
+    shift 2
+    [ "$#" -gt 0 ] || { echo "tmx run: a command is required" >&2; exit 2; }
+    body="{\"paneId\":$(json_string "$pane"),\"command\":$(json_string "$*")$(dry_field)}"
+    curl_json POST "/agent/hosts/${host}/dispatch" -d "$body" | emit
+    ;;
+
+  keys)
+    host="${1:?usage: tmx keys <host-id> <pane-id> <text>}"
+    pane="${2:?usage: tmx keys <host-id> <pane-id> <text>}"
+    shift 2
+    body="{\"paneId\":$(json_string "$pane"),\"text\":$(json_string "$*")$(dry_field)}"
+    curl_json POST "/agent/hosts/${host}/send-keys" -d "$body" | emit
+    ;;
+
+  wait)
+    host="${1:?usage: tmx wait <host-id> <pane-id> [states] [timeout-seconds]}"
+    pane="${2:?usage: tmx wait <host-id> <pane-id> [states] [timeout-seconds]}"
+    states="${3:-awaiting_input,finished}"
+    timeout="${4:-300}"
+
+    until_json="["
+    first=1
+    IFS=',' read -ra parts <<< "$states"
+    for state in "${parts[@]}"; do
+      [ $first -eq 1 ] || until_json="${until_json},"
+      until_json="${until_json}$(json_string "$state")"
+      first=0
+    done
+    until_json="${until_json}]"
+
+    body="{\"paneId\":$(json_string "$pane"),\"until\":${until_json},\"timeoutMs\":$((timeout * 1000))}"
+    # `--max-time` above the server's own budget: the server answers a timeout with 200 and a
+    # `timedOut` flag, and curl giving up first would turn that considered answer into a
+    # transport error.
+    curl_json POST "/agent/hosts/${host}/wait" -d "$body" --max-time $((timeout + 30)) | emit
+    ;;
+
+  watch)
+    # The whole loop in one command: run it, wait for it to need you or finish, show the screen.
+    # This is the shape an agent actually wants, and building it here rather than in the agent
+    # means the agent does not reimplement the sequencing (and get the ordering wrong).
+    host="${1:?usage: tmx watch <host-id> <pane-id> <command...>}"
+    pane="${2:?usage: tmx watch <host-id> <pane-id> <command...>}"
+    shift 2
+    [ "$#" -gt 0 ] || { echo "tmx watch: a command is required" >&2; exit 2; }
+
+    # A dry run of the loop is the dry run of its one write: nothing runs, so there is nothing
+    # to wait for or to capture.
+    if [ "$dry_run" = "1" ]; then
+      exec "$0" --dry-run run "$host" "$pane" "$@"
+    fi
+
+    "$0" run "$host" "$pane" "$@" >/dev/null
+    "$0" wait "$host" "$pane" >/dev/null
+    "$0" capture "$host" "$pane" 50
+    ;;
+
+  history)
+    limit="${1:-50}"
+    before="${2:-}"
+    set -- --get --data-urlencode "limit=${limit}"
+    [ -n "$before" ] && set -- "$@" --data-urlencode "before=${before}"
+    curl_json GET /agent/history "$@" | emit
+    ;;
+
+  *)
+    echo "tmx: unknown command '${cmd}'" >&2
+    usage
+    ;;
+esac

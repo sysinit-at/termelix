@@ -378,6 +378,66 @@ defmodule Termelix.OidcTest do
     end
   end
 
+  # --- tls_opts (private-CA IdP support) -------------------------------------
+
+  describe "tls_opts/1" do
+    test "verifies peers against the OS trust store when no ca_cert is configured" do
+      opts = Oidc.tls_opts(nil)
+
+      assert opts[:verify] == :verify_peer
+
+      if function_exported?(:public_key, :cacerts_get, 0) do
+        assert opts[:cacerts] == :public_key.cacerts_get()
+      else
+        assert opts[:cacerts] == []
+      end
+    end
+
+    test "a configured ca_cert PEM yields cacerts decoded from it" do
+      der = :crypto.strong_rand_bytes(64)
+      pem = :public_key.pem_encode([{:Certificate, der, :not_encrypted}])
+
+      opts = Oidc.tls_opts(pem)
+
+      assert opts[:verify] == :verify_peer
+      assert opts[:cacerts] == [der]
+    end
+  end
+
+  # Req adapter for the transport-options test. The request runs in the test process.
+  def run(request) do
+    send(self(), {:userinfo_request, to_string(request.url), request.options[:connect_options]})
+    {request, Req.Response.json(%{"sub" => "u1"})}
+  end
+
+  describe "tls_opts/1 threaded into the userinfo-endpoint GET" do
+    test "resolve_userinfo/3's userinfo-endpoint call carries the provider's ca_cert" do
+      # discovery/JWKS/token-exchange already thread `config["ca_cert"]`; this pins the one
+      # call that used to hardcode a literal `nil` (falling back to the OS trust store for a
+      # provider whose cert that store may not have). A custom Req `:adapter` (not `Req.Test`'s
+      # plug — that bypasses transport entirely, so `connect_options` never reaches it) sees
+      # the fully-built request, including the TLS options a real dispatch would use.
+      der = :crypto.strong_rand_bytes(64)
+      pem = :public_key.pem_encode([{:Certificate, der, :not_encrypted}])
+
+      Application.put_env(:termelix, :req_options, adapter: __MODULE__)
+      on_exit(fn -> Application.delete_env(:termelix, :req_options) end)
+
+      config = %{
+        "issuer_url" => "https://idp",
+        "userinfo_url" => "https://idp/userinfo",
+        "ca_cert" => pem
+      }
+
+      assert {:ok, %{"sub" => "u1"}} =
+               Oidc.resolve_userinfo(config, %{"access_token" => "tok"}, nil)
+
+      assert_received {:userinfo_request, "https://idp/userinfo", connect_opts}
+
+      assert connect_opts[:transport_opts][:cacerts] == [der]
+    end
+  end
+
   # --- verify_oidc_token (JOSE + stubbed JWKS) ------------------------------
 
   describe "verify_oidc_token/4" do

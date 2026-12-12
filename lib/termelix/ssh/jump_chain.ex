@@ -228,7 +228,12 @@ defmodule Termelix.SSH.JumpChain do
   end
 
   defp ssh_connect_host(opts) do
-    case :ssh.connect(String.to_charlist(opts.host), opts.port, ssh_opts(opts), @connect_timeout) do
+    case :ssh.connect(
+           ConnectOpts.dial_host(opts.host),
+           opts.port,
+           ssh_opts(opts),
+           @connect_timeout
+         ) do
       {:ok, conn} -> {:ok, conn}
       {:error, reason} -> {:error, {:connect_failed, reason}}
     end

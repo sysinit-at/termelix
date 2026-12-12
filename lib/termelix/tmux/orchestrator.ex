@@ -105,6 +105,21 @@ defmodule Termelix.Tmux.Orchestrator do
   """
   @spec dispatch(map(), target(), String.t()) :: {:ok, map()} | {:error, term()}
   def dispatch(host, pane, command) when is_binary(command) do
+    with :ok <- validate_command(command) do
+      case send_keys(host, pane, [{:literal, command}, :enter]) do
+        :ok -> {:ok, %{pane: pane, command: command, dispatchedAt: now_ms()}}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  @doc """
+  `:ok` for a command `dispatch/3` would type, else the reason it refuses.
+
+  Public so an agent dry run (`Termelix.Agent`) applies the same rule without sending anything.
+  """
+  @spec validate_command(String.t()) :: :ok | {:error, :empty_command | :multiline_command}
+  def validate_command(command) when is_binary(command) do
     cond do
       String.trim(command) == "" ->
         {:error, :empty_command}
@@ -116,10 +131,7 @@ defmodule Termelix.Tmux.Orchestrator do
         {:error, :multiline_command}
 
       true ->
-        case send_keys(host, pane, [{:literal, command}, :enter]) do
-          :ok -> {:ok, %{pane: pane, command: command, dispatchedAt: now_ms()}}
-          {:error, _reason} = error -> error
-        end
+        :ok
     end
   end
 
@@ -147,8 +159,7 @@ defmodule Termelix.Tmux.Orchestrator do
   def ensure_session(host, session, opts \\ []) do
     start_directory = Keyword.get(opts, :start_directory)
 
-    with :ok <- validate_session(session),
-         :ok <- validate_directory(start_directory) do
+    with :ok <- validate_session_args(session, start_directory) do
       if session_exists?(host, session) do
         {:ok, Map.put(first_pane(host, session), :created, false)}
       else
@@ -208,6 +219,16 @@ defmodule Termelix.Tmux.Orchestrator do
   # A session name reaches a command typed into a PTY and is also a tmux TARGET, where `.` and
   # `:` select a pane or window of some other session. `Tmux.safe_session_name?/1` is the one
   # rule for both.
+  @doc """
+  `:ok` when `ensure_session/3` would accept this session name and start directory, else the
+  first reason it refuses. Public for the agent dry run.
+  """
+  @spec validate_session_args(term(), term()) ::
+          :ok | {:error, :invalid_session | :invalid_directory}
+  def validate_session_args(session, start_directory) do
+    with :ok <- validate_session(session), do: validate_directory(start_directory)
+  end
+
   defp validate_session(session) when is_binary(session) do
     if Tmux.safe_session_name?(session), do: :ok, else: {:error, :invalid_session}
   end
@@ -310,6 +331,184 @@ defmodule Termelix.Tmux.Orchestrator do
   @spec default_until() :: [atom()]
   def default_until, do: [:awaiting_input, :finished]
 
+  @doc """
+  Dispatch `command` into `pane` and then block until it reaches one of `until`, in ONE call.
+
+  Two verbs a caller must not be allowed to interleave. A `dispatch` followed by a separate
+  `wait` races the watcher's cache: the wait can be answered by an observation taken between the
+  two calls — or worse, before the dispatch — and report the PREVIOUS command's completion as
+  this one's. This closes that window by capturing `started_at` **before** the dispatch is
+  issued, so `fresh_enough?/2` rejects every pre-dispatch snapshot. That ordering is the entire
+  reason the combined verb exists.
+
+  It is `dispatch/3` and the SAME `await/6` loop `wait/4` uses, in the one order that is safe —
+  no second copy of either.
+
+  Returns the dispatch result merged with the wait result:
+  `{:ok, %{pane, command, dispatchedAt, state, waited_ms}}`, `{:error, :timeout, %{...}}` with
+  the last state seen (also carrying `command` and `dispatchedAt`), or `{:error, term}` if the
+  dispatch itself was refused.
+  """
+  @spec dispatch_wait(map(), String.t(), integer(), target(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, :timeout, map()} | {:error, term()}
+  def dispatch_wait(host, user_id, host_id, pane, command, opts \\ []) do
+    until = opts |> Keyword.get(:until, default_until()) |> List.wrap()
+    timeout_ms = Keyword.get(opts, :timeout_ms, 300_000)
+
+    with :ok <- validate_pane(pane),
+         :ok <- validate_states(until),
+         {:ok, _pid} <- Watcher.ensure_started(user_id, host_id) do
+      topic = Watcher.topic(user_id, host_id)
+      Phoenix.PubSub.subscribe(Termelix.PubSub, topic)
+
+      # BEFORE the dispatch — this is the whole point. A snapshot the watcher took before this
+      # line cannot satisfy the wait (`fresh_enough?/2`), so the answer can only come from an
+      # observation of the state the dispatch just produced.
+      started_at = now_ms()
+
+      try do
+        case dispatch(host, pane, command) do
+          {:ok, dispatched} ->
+            # Observe now rather than at the next scheduled tick, exactly as `wait/4` does.
+            Watcher.poll_now(user_id, host_id)
+
+            case await(user_id, host_id, pane, until, timeout_ms, started_at) do
+              {:ok, waited} -> {:ok, Map.merge(dispatched, waited)}
+              {:error, :timeout, result} -> {:error, :timeout, Map.merge(dispatched, result)}
+              {:error, reason} -> {:error, reason}
+            end
+
+          {:error, _reason} = error ->
+            error
+        end
+      after
+        Phoenix.PubSub.unsubscribe(Termelix.PubSub, topic)
+      end
+    end
+  end
+
+  @doc """
+  Block until a literal `match` string appears in `pane`'s captured text, or `timeout_ms` elapses.
+
+  Where `wait/4` waits on the activity CLASSIFIER, this waits on the SCREEN: some commands never
+  move the classifier (a long log that keeps printing stays `:running`) yet a caller still wants
+  to know when a specific line has appeared. So this captures the pane and tests
+  `String.contains?/2`, on a floor so it is never more than one SSH round trip per second.
+
+  The floor matters: the watcher publishes only on CHANGE, and output that does not move the
+  classifier produces no tick, so a purely tick-driven loop would never re-capture. The floor is
+  what guarantees the screen is re-read even when nothing the watcher tracks has changed — while
+  still bounding the SSH cost. Ticks are used only to notice a pane that has VANISHED (which can
+  never print the marker) and to keep the watcher alive under a long wait.
+
+  Marker uniqueness is the caller's contract: `capture-pane` shows the CURRENT screen, repaints
+  included, so a marker already visible matches immediately. Callers must use a unique marker
+  (e.g. `DONE_$RANDOM`).
+
+  `host` (the connect-ready host map), `match` and `lines`/`timeout_ms` travel in `opts`.
+  Returns `{:ok, %{pane, matched: true, waited_ms}}`, `{:ok, %{pane, matched: false, state:
+  :gone, waited_ms}}` for a vanished pane, or `{:error, :timeout, %{pane, matched: false}}`.
+  """
+  @spec wait_output(String.t(), integer(), target(), keyword()) ::
+          {:ok, map()} | {:error, :timeout, map()} | {:error, term()}
+  def wait_output(user_id, host_id, pane, opts \\ []) do
+    host = Keyword.fetch!(opts, :host)
+    match = Keyword.fetch!(opts, :match)
+    timeout_ms = Keyword.get(opts, :timeout_ms, 300_000)
+    lines = opts |> Keyword.get(:lines) |> clamp_lines()
+
+    with :ok <- validate_pane(pane),
+         {:ok, _pid} <- Watcher.ensure_started(user_id, host_id) do
+      topic = Watcher.topic(user_id, host_id)
+      Phoenix.PubSub.subscribe(Termelix.PubSub, topic)
+      started_at = now_ms()
+      Watcher.poll_now(user_id, host_id)
+
+      ctx = %{
+        host: host,
+        user_id: user_id,
+        host_id: host_id,
+        pane: pane,
+        match: match,
+        lines: lines
+      }
+
+      try do
+        output_loop(ctx, started_at + timeout_ms, started_at)
+      after
+        Phoenix.PubSub.unsubscribe(Termelix.PubSub, topic)
+      end
+    end
+  end
+
+  # A capture is an SSH round trip, so the loop never re-reads the screen faster than this. The
+  # watcher's own fastest interval is 2 s and it publishes only on change, so this floor is what
+  # keeps a wait on non-classifier output from either spinning or going blind.
+  @output_capture_floor_ms 1_000
+
+  defp output_loop(ctx, deadline, started_at) do
+    # A long wait must keep the watcher alive, or it idle-stops on a quiet host mid-wait.
+    Watcher.touch(ctx.user_id, ctx.host_id)
+
+    case capture(ctx.host, ctx.pane, lines: ctx.lines) do
+      {:ok, %{text: text}} ->
+        if String.contains?(text, ctx.match) do
+          {:ok, %{pane: ctx.pane, matched: true, waited_ms: now_ms() - started_at}}
+        else
+          output_wait(ctx, deadline, started_at)
+        end
+
+      # One failed capture is transient — the host may have blipped — so we keep waiting rather
+      # than fail the whole wait on a single bad round trip. A pane that truly vanished is
+      # reported from the watcher's snapshot in `output_wait/3`, not from a capture error.
+      {:error, _reason} ->
+        output_wait(ctx, deadline, started_at)
+    end
+  end
+
+  defp output_wait(ctx, deadline, started_at) do
+    remaining = deadline - now_ms()
+
+    if remaining <= 0 do
+      {:error, :timeout, %{pane: ctx.pane, matched: false}}
+    else
+      receive do
+        {:tmux_state, _host_id, snapshot} ->
+          if fresh_enough?(snapshot, started_at) and pane_vanished?(snapshot, ctx.pane) do
+            # A pane that closed can never print the marker; report it rather than wait out the
+            # clock, the same call `wait/4` makes for a gone pane.
+            {:ok,
+             %{pane: ctx.pane, matched: false, state: :gone, waited_ms: now_ms() - started_at}}
+          else
+            output_wait(ctx, deadline, started_at)
+          end
+
+        {:tmux_transition, _host_id, _transition} ->
+          output_wait(ctx, deadline, started_at)
+      after
+        # The floor: re-capture only after this quiet window, so ticks cannot turn the loop into
+        # a capture storm and the absence of ticks cannot make it go blind.
+        min(remaining, @output_capture_floor_ms) -> output_loop(ctx, deadline, started_at)
+      end
+    end
+  end
+
+  # Present in a real observation that simply does not list this pane — a genuinely closed pane,
+  # as opposed to an empty/unreachable snapshot (no sessions), where "gone" would be a lie the
+  # timeout should tell instead.
+  defp pane_vanished?(snapshot, pane) do
+    sessions = Map.get(snapshot, :sessions, [])
+    sessions != [] and not pane_in?(sessions, pane)
+  end
+
+  defp pane_in?(sessions, pane) do
+    Enum.any?(sessions, fn session ->
+      Enum.any?(Map.get(session, :windows, []), fn window ->
+        Enum.any?(Map.get(window, :panes, []), fn p -> Map.get(p, :id) == pane end)
+      end)
+    end)
+  end
+
   # --- waiting ----------------------------------------------------------------
 
   defp await(user_id, host_id, pane, until, timeout_ms, started_at) do
@@ -321,8 +520,11 @@ defmodule Termelix.Tmux.Orchestrator do
     #
     # A snapshot taken after `started_at` is still allowed to satisfy the wait immediately;
     # what is refused is evidence older than the question.
+    #
+    # Read in order after the `poll_now/2` the caller just sent, not from the table: that poll
+    # publishes nothing if nothing changed, so its result can only be read here.
     last_state =
-      case Watcher.snapshot(user_id, host_id) do
+      case Watcher.snapshot_after_poll(user_id, host_id) do
         {:ok, snapshot} ->
           state = pane_state(snapshot, pane)
 
@@ -336,7 +538,7 @@ defmodule Termelix.Tmux.Orchestrator do
           nil
       end
 
-    receive_loop(pane, until, started_at + timeout_ms, started_at, last_state)
+    receive_loop(user_id, host_id, pane, until, started_at + timeout_ms, started_at, last_state)
   catch
     {:done, result} -> {:ok, result}
   end
@@ -350,32 +552,73 @@ defmodule Termelix.Tmux.Orchestrator do
     end
   end
 
-  defp receive_loop(pane, until, deadline, started_at, last_state) do
+  # `wait_output`'s `output_loop/3` touches the watcher every iteration for exactly this reason
+  # (its own comment: "a long wait must keep the watcher alive, or it idle-stops on a quiet
+  # host mid-wait"). `receive_loop/7` is a `receive`, not a poll loop, so a quiet host that
+  # produces no `:tmux_state`/`:tmux_transition` for longer than the watcher's 120 s idle window
+  # (`Watcher`'s `@idle_shutdown_ms`) never enters this clause on its own — the watcher stops
+  # itself, and the wait times out even though the command the caller is waiting on is still
+  # running and will finish. The floor below re-touches on a fixed cadence well under that
+  # window regardless of message traffic; every genuine message ALSO touches, on arrival.
+  # Overridable (`:tmux_orchestrator_watcher_touch_floor_ms`) for the same reason the watcher's
+  # own window is: a test shrinks both rather than running this for 30 real seconds.
+  @watcher_touch_floor_ms 30_000
+
+  defp watcher_touch_floor_ms,
+    do:
+      Application.get_env(
+        :termelix,
+        :tmux_orchestrator_watcher_touch_floor_ms,
+        @watcher_touch_floor_ms
+      )
+
+  defp receive_loop(user_id, host_id, pane, until, deadline, started_at, last_state) do
     remaining = deadline - now_ms()
+    floor = watcher_touch_floor_ms()
 
     if remaining <= 0 do
       {:error, :timeout, %{pane: pane, state: last_state}}
     else
       receive do
         {:tmux_state, _host_id, snapshot} ->
+          Watcher.touch(user_id, host_id)
+
           # Published snapshots are by construction newer than `started_at` — but a watcher
           # that was mid-tick when the subscription landed can deliver one that is not.
           if not fresh_enough?(snapshot, started_at) do
-            receive_loop(pane, until, deadline, started_at, last_state)
+            receive_loop(user_id, host_id, pane, until, deadline, started_at, last_state)
           else
-            handle_snapshot(snapshot, pane, until, deadline, started_at, last_state)
+            handle_snapshot(
+              user_id,
+              host_id,
+              snapshot,
+              pane,
+              until,
+              deadline,
+              started_at,
+              last_state
+            )
           end
 
         {:tmux_transition, _host_id, _transition} ->
           # The snapshot that accompanies it carries the full picture; this is a duplicate.
-          receive_loop(pane, until, deadline, started_at, last_state)
+          Watcher.touch(user_id, host_id)
+          receive_loop(user_id, host_id, pane, until, deadline, started_at, last_state)
       after
-        remaining -> {:error, :timeout, %{pane: pane, state: last_state}}
+        min(remaining, floor) ->
+          if remaining <= floor do
+            {:error, :timeout, %{pane: pane, state: last_state}}
+          else
+            # A floor tick, not the real deadline: nothing arrived in @watcher_touch_floor_ms,
+            # so touch the watcher and keep waiting for either a message or the genuine timeout.
+            Watcher.touch(user_id, host_id)
+            receive_loop(user_id, host_id, pane, until, deadline, started_at, last_state)
+          end
       end
     end
   end
 
-  defp handle_snapshot(snapshot, pane, until, deadline, started_at, _last_state) do
+  defp handle_snapshot(user_id, host_id, snapshot, pane, until, deadline, started_at, _last_state) do
     case pane_state(snapshot, pane) do
       nil ->
         # The pane is gone. That is an outcome, not a hang: a pane that closed cannot reach any
@@ -387,7 +630,7 @@ defmodule Termelix.Tmux.Orchestrator do
         if state in until do
           {:ok, %{pane: pane, state: state, waited_ms: now_ms() - started_at}}
         else
-          receive_loop(pane, until, deadline, started_at, state)
+          receive_loop(user_id, host_id, pane, until, deadline, started_at, state)
         end
     end
   end
@@ -403,6 +646,15 @@ defmodule Termelix.Tmux.Orchestrator do
   end
 
   # --- key encoding -----------------------------------------------------------
+
+  @doc """
+  `:ok` when `send_keys/3` would encode every key, else `{:error, {:unsupported_key, key}}`.
+  Public for the agent dry run.
+  """
+  @spec validate_keys([key()]) :: :ok | {:error, {:unsupported_key, term()}}
+  def validate_keys(keys) when is_list(keys) do
+    with {:ok, _args} <- key_args(keys), do: :ok
+  end
 
   defp key_args(keys) do
     Enum.reduce_while(keys, {:ok, []}, fn key, {:ok, acc} ->
@@ -430,15 +682,24 @@ defmodule Termelix.Tmux.Orchestrator do
 
   # --- validation -------------------------------------------------------------
 
+  @doc """
+  `true` for a well-formed tmux pane id (`%12`), `false` for anything else.
+
+  Public so `Termelix.Agent` can reject a malformed pane BEFORE `claim_wait/2` takes an ETS
+  slot for it — every wait verb here validates the pane too (via `validate_pane/1` below), but
+  that runs only after the caller has already claimed one.
+  """
+  @spec valid_pane_id?(term()) :: boolean()
+  def valid_pane_id?(pane) when is_binary(pane), do: Regex.match?(@pane_id_re, pane)
+  def valid_pane_id?(_pane), do: false
+
   # Only a tmux pane id. Session/window names would have to be screened for tmux's own target
   # syntax (`.` and `:` select a pane or window of some OTHER session — see
   # `Tmux.safe_session_name?/1`), and a verb that writes keystrokes into a terminal is the
   # wrong place to be clever about targeting.
-  defp validate_pane(pane) when is_binary(pane) do
-    if Regex.match?(@pane_id_re, pane), do: :ok, else: {:error, :invalid_pane}
+  defp validate_pane(pane) do
+    if valid_pane_id?(pane), do: :ok, else: {:error, :invalid_pane}
   end
-
-  defp validate_pane(_pane), do: {:error, :invalid_pane}
 
   defp validate_states(states) do
     known = Activity.states() ++ [:gone]

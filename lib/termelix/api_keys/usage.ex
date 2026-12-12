@@ -68,7 +68,12 @@ defmodule Termelix.ApiKeys.Usage do
   def ensure_table do
     case :ets.whereis(@table) do
       :undefined ->
-        :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
+        :ets.new(
+          @table,
+          [:named_table, :public, :set, {:write_concurrency, true}] ++
+            Termelix.EtsOwner.heir_opt()
+        )
+
         :ok
 
       _tid ->

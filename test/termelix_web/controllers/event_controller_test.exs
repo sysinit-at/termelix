@@ -65,6 +65,9 @@ defmodule TermelixWeb.EventControllerTest do
       })
 
     on_exit(fn -> Watcher.stop(user.id, host.id) end)
+    # The stream starts an inbox consumer as part of its interest; stop it with the connection so
+    # it does not outlive the test's sandbox and tick against a closed connection.
+    on_exit(fn -> Termelix.AgentInbox.Consumer.stop(user.id) end)
     %{user: user, token: token, host: host, port: port}
   end
 
@@ -120,6 +123,48 @@ defmodule TermelixWeb.EventControllerTest do
     :gen_tcp.close(socket)
   end
 
+  test "an awaiting-input item reaches the client as agent_input_needed", ctx do
+    {:ok, socket} = connect(ctx.port, ctx.token)
+    assert read_until(socket, ~r/event: ready/, 5_000)
+
+    Phoenix.PubSub.broadcast(
+      Termelix.PubSub,
+      Termelix.AgentInbox.topic(ctx.user.id),
+      {:agent_input_needed,
+       %{
+         id: 7,
+         hostId: ctx.host.id,
+         paneId: "%2",
+         sessionName: "work",
+         prompt: "Proceed?",
+         options: [%{n: 1, label: "Yes"}],
+         createdAt: "2026-08-21T00:00:00Z"
+       }}
+    )
+
+    assert frame = read_until(socket, ~r/event: agent_input_needed/, 5_000)
+    assert frame =~ ~s("paneId":"%2")
+    assert frame =~ ~s("id":7)
+
+    :gen_tcp.close(socket)
+  end
+
+  test "a resolved item reaches the client as agent_input_resolved", ctx do
+    {:ok, socket} = connect(ctx.port, ctx.token)
+    assert read_until(socket, ~r/event: ready/, 5_000)
+
+    Phoenix.PubSub.broadcast(
+      Termelix.PubSub,
+      Termelix.AgentInbox.topic(ctx.user.id),
+      {:agent_input_resolved, %{id: 7, hostId: ctx.host.id, paneId: "%2", status: "answered"}}
+    )
+
+    assert frame = read_until(socket, ~r/event: agent_input_resolved/, 5_000)
+    assert frame =~ ~s("status":"answered")
+
+    :gen_tcp.close(socket)
+  end
+
   test "one user's events never reach another user's stream", ctx do
     {:ok, other, _} =
       Accounts.register_user("sse-o-#{System.unique_integer([:positive])}", "password-123-abc")
@@ -171,6 +216,31 @@ defmodule TermelixWeb.EventControllerTest do
     # asserting on a socket close would be asserting on the wrong layer and would pass only by
     # accident on a server that did not implement keep-alive.
     assert read_until(socket, ~r/\r\n0\r\n\r\n/, 5_000, seen), "the stream never terminated"
+    :gen_tcp.close(socket)
+  end
+
+  test "an endpoint drain ends the stream promptly, not at the drain timeout", ctx do
+    # The listener from `setup_all` is shared by every test here, so this one drains a listener
+    # of its own — same plug, same code path, same defaults.
+    {:ok, server} =
+      Bandit.start_link(plug: TermelixWeb.Endpoint, scheme: :http, ip: {127, 0, 0, 1}, port: 0)
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    on_exit(fn -> if Process.alive?(server), do: Process.exit(server, :kill) end)
+
+    {:ok, socket} = connect(port, ctx.token)
+    assert read_until(socket, ~r/event: ready/, 5_000)
+
+    # `ThousandIsland.stop/2` is the path a SIGTERM takes: acceptors first, then every connection
+    # is told to shut down and given `connection_wait` before it is killed. That wait was the
+    # pre-fix cost of every redeploy: a stream blocked in `receive` never saw the shutdown
+    # message, so it was killed at the deadline — 15 s during which the node kept serving.
+    started = System.monotonic_time(:millisecond)
+    drain = Task.async(fn -> ThousandIsland.stop(server, 15_000) end)
+
+    assert stream_ended?(socket, 3_000), "the stream outlived the drain"
+    assert System.monotonic_time(:millisecond) - started < 3_000
+    Task.await(drain, 20_000)
     :gen_tcp.close(socket)
   end
 
@@ -255,6 +325,28 @@ defmodule TermelixWeb.EventControllerTest do
     case :gen_tcp.recv(socket, 0, timeout) do
       {:ok, data} -> read_all(socket, timeout, acc <> data)
       {:error, _} -> acc
+    end
+  end
+
+  # The terminating chunk or a plain close — either ends the client's stream.
+  defp stream_ended?(socket, timeout, acc \\ "") do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    case :gen_tcp.recv(socket, 0, max(timeout, 1)) do
+      {:ok, data} ->
+        acc = acc <> data
+
+        cond do
+          acc =~ ~r/\r\n0\r\n\r\n/ -> true
+          System.monotonic_time(:millisecond) >= deadline -> false
+          true -> stream_ended?(socket, deadline - System.monotonic_time(:millisecond), acc)
+        end
+
+      {:error, :closed} ->
+        true
+
+      {:error, _} ->
+        false
     end
   end
 end

@@ -51,6 +51,70 @@ defmodule Termelix.Crypto.SystemCryptoTest do
     end
   end
 
+  # The failure this guards is silent and total: if an unreadable `.env` were treated as an
+  # absent one, `init/1` would mint a fresh ENCRYPTION_KEY and every DEK already wrapped
+  # under the old one becomes permanently `:locked` — every stored credential in the
+  # instance, with nothing in the logs pointing at the cause. Only `:enoent` may mean
+  # "generate".
+  describe "read_env_file/1 — unreadable is not absent" do
+    setup do
+      dir = Path.join(System.tmp_dir!(), "termelix_env_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf!(dir) end)
+      {:ok, dir: dir}
+    end
+
+    test "a missing file is an empty environment (the legitimate first boot)", %{dir: dir} do
+      assert SystemCrypto.read_env_file(Path.join(dir, ".env")) == %{}
+    end
+
+    test "a readable file is parsed, ignoring comments and malformed lines", %{dir: dir} do
+      path = Path.join(dir, ".env")
+
+      File.write!(path, """
+      # a comment
+      JWT_SECRET=abc123
+      malformed-line
+      ENCRYPTION_KEY = def456
+      """)
+
+      assert SystemCrypto.read_env_file(path) == %{
+               "JWT_SECRET" => "abc123",
+               "ENCRYPTION_KEY" => "def456"
+             }
+    end
+
+    test "a file that cannot be read raises instead of reporting an empty environment", %{
+      dir: dir
+    } do
+      # A directory where the file should be: :eisdir on every platform, no reliance on the
+      # test user lacking permissions (root would read a 0000 file just fine).
+      path = Path.join(dir, ".env")
+      File.mkdir_p!(path)
+
+      assert_raise File.Error, ~r/refusing to generate new ones over it/, fn ->
+        SystemCrypto.read_env_file(path)
+      end
+    end
+
+    test "an unreadable file raises rather than being clobbered by a permission error", %{
+      dir: dir
+    } do
+      path = Path.join(dir, ".env")
+      File.write!(path, "JWT_SECRET=keepme\n")
+      File.chmod!(path, 0o000)
+
+      # Running as root defeats mode bits entirely; skip rather than assert something false.
+      case File.read(path) do
+        {:error, :eacces} ->
+          assert_raise File.Error, fn -> SystemCrypto.read_env_file(path) end
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
   test "DATA_DIR/.env is not readable by group/others (mode 0600)" do
     data_dir = Application.get_env(:termelix, :data_dir)
     path = Path.join(data_dir, ".env")

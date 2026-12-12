@@ -42,7 +42,16 @@ defmodule Termelix.SSH.Sftp do
   # Chunk size for streamed downloads and uploads (256 KB).
   @stream_chunk_size 262_144
   # Extra SFTP channels opened on the same connection to parallelize directory-listing stats.
-  @stat_channel_count 8
+  # Sized against OpenSSH's default `MaxSessions` (10 channels per connection): the SPA lists the
+  # main pane and the directory tree at the same time, and two listings of 1 + 4 channels fit,
+  # where two of 1 + 8 did not. A listing uses as many as it gets (`open_stat_channels/2`), so a
+  # server with a lower limit, or other channels on the same pooled connection, only narrow the
+  # fan-out.
+  @stat_channel_count 4
+  # A directory listing beyond this many entries is truncated rather than fully materialized
+  # and stat'd — unlike read_file/download_file's byte caps, list_dir had no bound at all, so
+  # a hostile or simply huge directory paid a full `lstat` (+ `readlink`) round-trip per name.
+  @max_list_entries 20_000
 
   @s_ifmt 0o170000
   @s_ifdir 0o040000
@@ -74,9 +83,11 @@ defmodule Termelix.SSH.Sftp do
   # --- public API -----------------------------------------------------------
 
   @doc """
-  List a directory on the host. Returns `{:ok, %{files: [entry], path: path}}` where each
-  entry mirrors the Node SFTP listing (name/type/size/modified/permissions/owner/group/
-  linkTarget/path/executable). `.`/`..` are dropped; symlink targets are resolved.
+  List a directory on the host. Returns `{:ok, %{files: [entry], path: path, truncated:
+  bool}}` where each entry mirrors the Node SFTP listing (name/type/size/modified/
+  permissions/owner/group/linkTarget/path/executable). `.`/`..` are dropped; symlink targets
+  are resolved. A listing beyond #{@max_list_entries} entries is capped to that many, in
+  `list_dir` order, with `truncated: true`.
 
   The per-entry `lstat`/`readlink` round-trips are fanned out over up to
   #{@stat_channel_count} extra channels on the same connection (see `stat_all/4`); entry
@@ -87,17 +98,41 @@ defmodule Termelix.SSH.Sftp do
     with_channel(host_id, user_id, fn conn, chan ->
       case :ssh_sftp.list_dir(chan, String.to_charlist(path), @connect_timeout) do
         {:ok, names} ->
-          entries =
-            names
-            |> Enum.reject(&(&1 in [~c".", ~c".."]))
-            |> Enum.map(&List.to_string/1)
+          {capped, truncated} = names |> decode_entry_names() |> cap_entries()
 
-          {:ok, %{files: stat_all(conn, chan, path, entries), path: path}}
+          {:ok, %{files: stat_all(conn, chan, path, capped), path: path, truncated: truncated}}
 
         {:error, reason} ->
           {:error, classify(reason)}
       end
     end)
+  end
+
+  @doc false
+  # Drop "."/".." and repair each name to valid UTF-8. `ssh_xfer:decode_names/3` decodes raw
+  # wire bytes with `unicode:characters_to_list/1` and, for a name a remote host sent in a
+  # non-UTF-8 encoding (Latin-1 being the common case), passes its `{:error, valid, rest}` /
+  # `{:incomplete, valid, rest}` tuple straight through in place of a charlist — so `names`
+  # can mix ordinary charlists with those tuples. Extracted (rather than inlined) so the
+  # decoding of that tuple shape can be unit-tested without a server that actually sends
+  # invalid bytes on the wire (OTP's own `unicode:characters_to_binary/1` on the encode side
+  # refuses to produce them from a real file's charlist name).
+  def decode_entry_names(names) do
+    names
+    |> Enum.reject(&(&1 in [~c".", ~c".."]))
+    |> Enum.map(&Termelix.Utf8.repair/1)
+  end
+
+  @doc false
+  # Cap a decoded name list to `@max_list_entries`, in `list_dir` order, and report whether
+  # the cap was hit. Extracted so the cap can be exercised with a synthetic listing instead
+  # of creating tens of thousands of files against the live test daemon.
+  def cap_entries(entries) do
+    if length(entries) > @max_list_entries do
+      {Enum.take(entries, @max_list_entries), true}
+    else
+      {entries, false}
+    end
   end
 
   @doc """
@@ -131,14 +166,21 @@ defmodule Termelix.SSH.Sftp do
 
   @doc """
   Write `content` to `path`, preserving the existing file's permission bits when it already
-  exists (best-effort chmod, like the Node route). `content` is interpreted as base64 when it
-  round-trips cleanly, otherwise as UTF-8 text. Returns `{:ok, %{message, path, toast}}`.
+  exists (best-effort chmod, like the Node route). Returns `{:ok, %{message, path, toast}}`.
+
+  `encoding` is optional — no current client (`ssh-file-operations-api.ts`, the mobile
+  `main-axios.ts`) ever sends it, both writing back exactly what `read_file/3` handed them
+  with no flag. `"base64"` forces a decode and `"utf8"` forces literal bytes; anything else
+  (`nil` included) falls back to the sniffing heuristic that write-back-what-was-read round
+  trip depends on: `content` is treated as base64 only when it decodes and re-encodes to the
+  exact same string, otherwise as literal UTF-8 text.
   """
-  @spec write_file(integer() | String.t(), String.t(), String.t(), binary()) :: result()
-  def write_file(host_id, user_id, path, content) do
+  @spec write_file(integer() | String.t(), String.t(), String.t(), binary(), String.t() | nil) ::
+          result()
+  def write_file(host_id, user_id, path, content, encoding \\ nil) do
     with_channel(host_id, user_id, fn _conn, chan ->
       pth = String.to_charlist(path)
-      bytes = decode_write_content(content)
+      bytes = decode_write_content(content, encoding)
       preserved = preserved_mode(chan, pth)
 
       case :ssh_sftp.write_file(chan, pth, bytes, @connect_timeout) do
@@ -164,6 +206,61 @@ defmodule Termelix.SSH.Sftp do
         {:error, reason} -> {:error, classify(reason)}
       end
     end)
+  end
+
+  @doc """
+  Resolve a path the user typed into the absolute path the file manager lists.
+
+    * `""`, `"."`, `"~"`, `"$HOME"` and `"${HOME}"` are the login (home) directory: SFTP
+      `realpath` of `"."`, because an SFTP session starts there.
+    * `"~/x"` and `"$HOME/x"` are `x` under that directory. The rest is joined, not resolved, so
+      it need not exist yet.
+    * Any other path is resolved by the server's `realpath` (relative paths start at home).
+    * Other `$VARIABLES` cannot be expanded over SFTP: `{:error, :unsupported_variable}`.
+
+  Returns `{:ok, %{resolvedPath: path}}`.
+  """
+  @spec resolve_path(integer() | String.t(), String.t(), String.t()) :: result()
+  def resolve_path(host_id, user_id, path) do
+    with_channel(host_id, user_id, fn _conn, chan ->
+      case home_relative(String.trim(path)) do
+        {:home, rest} ->
+          with {:ok, home} <- real_path(chan, ".") do
+            {:ok, %{resolvedPath: join_home(home, rest)}}
+          end
+
+        {:path, other} ->
+          with {:ok, resolved} <- real_path(chan, other), do: {:ok, %{resolvedPath: resolved}}
+
+        :unsupported ->
+          {:error, :unsupported_variable}
+      end
+    end)
+  end
+
+  defp home_relative(path) when path in ["", ".", "~", "$HOME", "${HOME}"], do: {:home, ""}
+  defp home_relative("~/" <> rest), do: {:home, rest}
+  defp home_relative("$HOME/" <> rest), do: {:home, rest}
+  defp home_relative("${HOME}/" <> rest), do: {:home, rest}
+
+  defp home_relative(path) do
+    if String.contains?(path, "$"), do: :unsupported, else: {:path, path}
+  end
+
+  defp join_home(home, ""), do: home
+  defp join_home("/", rest), do: "/" <> String.trim_leading(rest, "/")
+
+  defp join_home(home, rest),
+    do: String.trim_trailing(home, "/") <> "/" <> String.trim_leading(rest, "/")
+
+  # OTP 29's `ssh_sftp:real_path/3` answers with the raw SSH_FXP_NAME entry list,
+  # `[{name, attrs}]`, not the bare name its spec promises. Both shapes are accepted.
+  defp real_path(chan, path) do
+    case :ssh_sftp.real_path(chan, String.to_charlist(path), @connect_timeout) do
+      {:ok, [{name, _attrs} | _]} -> {:ok, :unicode.characters_to_binary(name)}
+      {:ok, name} when is_list(name) -> {:ok, :unicode.characters_to_binary(name)}
+      {:error, reason} -> {:error, classify(reason)}
+    end
   end
 
   @doc """
@@ -373,8 +470,14 @@ defmodule Termelix.SSH.Sftp do
       case Pool.checkout(opts) do
         {:ok, conn} ->
           case sftp_channel(conn) do
-            {:ok, chan} -> open_download_on(conn, chan, path, _close_conn? = false)
-            {:error, _} -> open_download_fresh(opts, path)
+            {:ok, chan} ->
+              open_download_on(conn, chan, path, _close_conn? = false)
+
+            {:error, reason} ->
+              # See the matching branch in `with_channel/2`: evict a half-open pooled conn
+              # instead of leaving it to fail every download open with the same timeout.
+              if Pool.dead_conn?(reason), do: Pool.evict(opts, conn, reason)
+              open_download_fresh(opts, path)
           end
 
         {:error, reason} ->
@@ -388,7 +491,7 @@ defmodule Termelix.SSH.Sftp do
   defp open_download_fresh(opts, path) do
     case Pool.fresh_conn(opts) do
       {:ok, conn} ->
-        case :ssh_sftp.start_channel(conn, timeout: @connect_timeout) do
+        case start_channel(conn) do
           {:ok, chan} ->
             open_download_on(conn, chan, path, _close_conn? = true)
 
@@ -532,7 +635,12 @@ defmodule Termelix.SSH.Sftp do
                 :ssh_sftp.stop_channel(chan)
               end
 
-            {:error, _} ->
+            {:error, reason} ->
+              # A half-open pooled conn (peer rebooted, NAT dropped the flow) surfaces only
+              # here — the data plane sets no keepalive — and nothing else evicts it, so
+              # every later file-manager call on this key paid the full channel-open timeout
+              # before falling back. Evict it, exactly as `Termelix.SSH.Exec.degrade/5` does.
+              if Pool.dead_conn?(reason), do: Pool.evict(opts, conn, reason)
               with_fresh_channel(opts, fun)
           end
 
@@ -549,7 +657,7 @@ defmodule Termelix.SSH.Sftp do
     case Pool.fresh_conn(opts) do
       {:ok, conn} ->
         try do
-          case :ssh_sftp.start_channel(conn, timeout: @connect_timeout) do
+          case start_channel(conn) do
             {:ok, chan} ->
               try do
                 fun.(conn, chan)
@@ -569,15 +677,37 @@ defmodule Termelix.SSH.Sftp do
     end
   end
 
-  # `start_channel` on a dead pooled conn raises (a gen call to a vanished pid) instead of
-  # returning an error tuple; both shapes mean "try a dedicated connection".
-  defp sftp_channel(conn) do
+  # The main channel of an operation on a pooled connection. Any refusal (see
+  # `start_channel/1`) means "try a dedicated connection": a server at its `MaxSessions` refuses
+  # the pooled connection's next channel, and a fresh connection has its own budget.
+  defp sftp_channel(conn), do: start_channel(conn)
+
+  # Every SFTP channel open goes through here, so every caller sees `{:ok, chan}` or
+  # `{:error, reason}` and nothing else.
+  #
+  # `:ssh_sftp.start_channel/2` passes a refused channel open through raw, as
+  # `{:open_error, reason_code, description, language}`. OpenSSH answers that when `MaxSessions`
+  # is reached (code 2, SSH_OPEN_CONNECT_FAILED). Callers that matched only `{:ok, _}` and
+  # `{:error, _}` raised `CaseClauseError` on it: a 500, and in the stat fan-out also leaked the
+  # channels already opened. On a dead pooled conn the call exits (a gen call to a vanished pid)
+  # instead of returning.
+  defp start_channel(conn) do
     case :ssh_sftp.start_channel(conn, timeout: @connect_timeout) do
-      {:ok, chan} -> {:ok, chan}
-      {:error, reason} -> {:error, reason}
+      {:ok, chan} ->
+        {:ok, chan}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      {:open_error, code, description, _language} ->
+        {:error, {:channel_refused, code, to_string(description)}}
+
+      other ->
+        {:error, {:unexpected_channel_answer, other}}
     end
   catch
     :exit, _ -> {:error, :conn_down}
+    :error, reason -> {:error, {:channel_open_failed, reason}}
   end
 
   defp resolve_host(host_id, user_id) do
@@ -636,34 +766,31 @@ defmodule Termelix.SSH.Sftp do
 
   defp stat_all(conn, chan, path, entries) do
     case open_stat_channels(conn, min(@stat_channel_count, length(entries))) do
-      {:ok, chans} ->
+      [] ->
+        Enum.map(entries, &build_entry(chan, path, &1))
+
+      chans ->
         try do
           parallel_stat(chans, path, entries)
         after
           Enum.each(chans, &:ssh_sftp.stop_channel/1)
         end
-
-      :error ->
-        Enum.map(entries, &build_entry(chan, path, &1))
     end
   end
 
-  # Open up to `count` extra SFTP channels on the same connection. On any failure, close
-  # what was opened and return `:error` so the caller falls back to the sequential path.
-  defp open_stat_channels(conn, count) do
-    Enum.reduce_while(1..count, {:ok, []}, fn _, {:ok, chans} ->
-      case :ssh_sftp.start_channel(conn, timeout: @connect_timeout) do
-        {:ok, chan} -> {:cont, {:ok, [chan | chans]}}
-        {:error, _reason} -> {:halt, {:partial, chans}}
-      end
-    end)
-    |> case do
-      {:ok, chans} ->
-        {:ok, chans}
+  # Open up to `count` extra SFTP channels on the same connection and return the ones that
+  # opened, possibly none. The first refusal stops the opening: the server is at its limit, and
+  # the channels already open are used rather than closed, so a narrower fan-out replaces the
+  # all-or-nothing fallback. `start_channel/1` never raises, so nothing opened here can be lost
+  # between the open and the caller's `after`.
+  defp open_stat_channels(conn, count), do: open_stat_channels(conn, count, [])
 
-      {:partial, chans} ->
-        Enum.each(chans, &:ssh_sftp.stop_channel/1)
-        :error
+  defp open_stat_channels(_conn, 0, chans), do: chans
+
+  defp open_stat_channels(conn, count, chans) do
+    case start_channel(conn) do
+      {:ok, chan} -> open_stat_channels(conn, count - 1, [chan | chans])
+      {:error, _refused} -> chans
     end
   end
 
@@ -762,7 +889,7 @@ defmodule Termelix.SSH.Sftp do
 
   defp read_link_target(chan, full) do
     case :ssh_sftp.read_link(chan, String.to_charlist(full), @connect_timeout) do
-      {:ok, target} -> List.to_string(target)
+      {:ok, target} -> Termelix.Utf8.repair(target)
       _ -> nil
     end
   end
@@ -832,7 +959,7 @@ defmodule Termelix.SSH.Sftp do
         names
         |> Enum.reject(&(&1 in [~c".", ~c".."]))
         |> Enum.reduce_while(:ok, fn name, :ok ->
-          case delete_entry(chan, join_path(path, List.to_string(name))) do
+          case delete_entry(chan, join_path(path, Termelix.Utf8.repair(name))) do
             :ok -> {:cont, :ok}
             {:error, reason} -> {:halt, {:error, reason}}
           end
@@ -1108,6 +1235,19 @@ defmodule Termelix.SSH.Sftp do
       toast: %{type: "success", message: "File written: #{path}"}
     }
   end
+
+  # An explicit `encoding` is authoritative: skip the sniff heuristic entirely.
+  defp decode_write_content(content, "base64") do
+    case Base.decode64(content) do
+      {:ok, decoded} -> decoded
+      # Not actually valid base64 despite the flag — write it literally rather than
+      # corrupting or rejecting content the caller may not control.
+      :error -> to_string(content)
+    end
+  end
+
+  defp decode_write_content(content, "utf8"), do: to_string(content)
+  defp decode_write_content(content, _no_explicit_encoding), do: decode_write_content(content)
 
   # Mirrors the Node heuristic: treat `content` as base64 only when it decodes and re-encodes
   # to the exact same string; otherwise write it as UTF-8 text. `Base.decode64/1` is already

@@ -1,73 +1,86 @@
 # Termelix
 
-Self-hosted SSH & remote management on the Erlang VM: web terminals, tunnels, file
-management, host metrics and alerting, RBAC/SSO, session recordings, and an agent interface
-(API keys, CLI, MCP) — all served by a **single supervised Phoenix app**.
+Termelix is a self-hosted SSH workspace. Open terminals in the browser, reconnect to tmux sessions,
+transfer files over SFTP, manage tunnels, and monitor host metrics and alerts. One Phoenix application
+serves the React UI, HTTP API, and WebSockets.
 
-Termelix began as an Elixir/Phoenix port of [Termix](https://github.com/Termix-SSH/Termix)
-and still speaks the HTTP/WS contract of the Termix React SPA — the UI is built from
-[our fork](https://github.com/sysinit-at/termelix-frontend) — but it has since become its
-own product: the ~103K-LOC Node/TypeScript backend (12 micro-services behind nginx) is
-replaced by one OTP application, the remote-desktop protocols (RDP/VNC/Telnet) are gone,
-several upstream features were retired, and the agent interface and tmux monitoring are new.
+Termelix began as an Elixir port of [Termix](https://github.com/Termix-SSH/Termix).
+The [web client](https://github.com/sysinit-at/termelix-frontend) is maintained separately.
+Use the same release tag for both repositories.
 
-Why the BEAM: OTP gives native SSH (`:ssh`), crypto (`:crypto`), and LDAP (`:eldap`); Phoenix
-Channels/WebSockets fit the terminal/tunnel/console streams; and OTP supervision models the
-long-lived SSH sessions, pools, and tunnels far better than Node singletons. The feasibility
-study concluded **GO, no blockers**.
+## Installation
 
-## Status
-
-Working and verified end-to-end:
-
-- **Data**: faithful 49-table schema, data-compatible with an existing Termix SQLite DB.
-- **Crypto**: HKDF, AES-256-GCM field envelopes, v3 per-user DEK wrap — **byte-compatible with the
-  Node implementation** (proven against Node-generated vectors).
-- **Auth**: register / login (JWT `jwt` cookie) / `/users/me` / logout, bcrypt, sessions.
-- **Hosts**: full CRUD, DEK-encrypted secrets, secret-stripped camelCase responses.
-- **SSH terminal**: over WebSocket via OTP `:ssh` (connect/auth/PTY/shell/resize) — proven against
-  an in-VM SSH daemon.
-- **Credentials, snippets, user preferences**: CRUD.
-- **Frontend**: the built React SPA is served same-origin from `priv/static/spa`.
-
-## Quick start
-
-Requires Erlang/OTP 26+ and Elixir 1.17+ (developed on OTP 29 / Elixir 1.20).
+Download the Docker archive for your Linux host from [the release page](https://github.com/sysinit-at/termelix/releases/tag/v0.5.1)
+along with `SHA256SUMS`. Choose `amd64` for Intel and AMD systems or `arm64` for 64-bit ARM.
+Set `arch` to match the file you downloaded. The image includes the web client.
 
 ```sh
-mix deps.get
-mix ecto.create && mix ecto.migrate
-./scripts/build-frontend.sh        # builds the React SPA into priv/static/spa (optional)
-mix phx.server                     # http://localhost:4000
+arch=amd64
+file="termelix-v0.5.1-linux-$arch.tar.gz"
+grep -F "  $file" SHA256SUMS | shasum -a 256 -c - &&
+  docker load -i "$file" &&
+  docker run -d --name termelix --restart unless-stopped \
+    -p 127.0.0.1:8080:8080 \
+    -v termelix-data:/app/data termelix:v0.5.1
 ```
 
-Root secrets (JWT/DB/encryption keys) are generated on first boot into `DATA_DIR/.env`
-(`DATA_DIR` defaults to `./db/data`). To reuse an existing Termix database, point `DATABASE_PATH`
-at it and provide the matching `ENCRYPTION_KEY`/`JWT_SECRET`/`DATABASE_KEY`.
+Open [localhost on port 8080](http://localhost:8080) and create the first administrator account.
+Keep setup private. For remote access, configure HTTPS at a reverse proxy, set `PHX_HOST` to the public
+hostname and restrict `TRUSTED_PROXIES` to the proxy addresses. Set `ALLOWED_ORIGINS` only if additional
+trusted browser origins are required.
+
+To build the image from source with Docker Compose, start in an empty working directory.
 
 ```sh
-mix test        # crypto compat, auth flow, SSH terminal, CRUD suites
+git clone --branch v0.5.1 --depth 1 https://github.com/sysinit-at/termelix.git
+cd termelix
+git clone --branch v0.5.1 --depth 1 https://github.com/sysinit-at/termelix-frontend.git frontend
+docker compose -f docker/docker-compose.yml up --build -d
 ```
 
-## Container image
+## Upgrading and backups
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are built by CI from this repo plus the
-[frontend fork](https://github.com/sysinit-at/termelix-frontend) and published to GHCR:
+Before upgrading, stop the container and back up the entire data volume. Verify that the archive
+contains the SQLite database, any WAL files, and `/app/data/.env`. Protect the backup like a password.
+Preserve any secrets supplied through the environment separately. The original `ENCRYPTION_KEY` is
+required to decrypt stored credentials. Restart with the same volume and configuration.
+
+Migrations run at startup. Check `/health/live` for liveness and `/health/ready` for database readiness.
+For native apps using OIDC, upgrade the client to 0.5.1 or later before upgrading the server.
+Older clients that omit the sign-in challenge cannot complete that flow.
+
+## Development
+
+Use Elixir 1.20 with Erlang/OTP 29, Node.js 24 and npm 11 or later. Put the frontend checkout beside
+this repository, or set `TERMELIX_FRONTEND_SRC` to the path of a matching checkout.
 
 ```sh
-docker run -p 8080:8080 -v termelix-data:/app/data ghcr.io/sysinit-at/termelix:latest
+mix deps.get --check-locked
+mix ecto.create
+mix ecto.migrate
+./scripts/build-frontend.sh
+mix phx.server
 ```
 
-## Layout
+Open [localhost on port 4000](http://localhost:4000). Run `mix precommit` for the project checks.
+Development data lives under `./db/data`. Never commit local databases or generated credentials.
 
-- `lib/termelix/crypto/` — HKDF, field crypto, DEK wrap, system keys (byte-compatible with Node)
-- `lib/termelix/schema/` — Ecto schemas (schema.ts camelCase keys over snake_case columns)
-- `lib/termelix/ssh/` — OTP `:ssh` client (terminal engine) + client-key callback
-- `lib/termelix/*.ex` — contexts (accounts, hosts, credentials, snippets, preferences, …)
-- `lib/termelix_web/` — endpoint, router, plugs (auth/CORS), controllers, terminal WebSocket
+## Command-line client
+
+Download `tmx` and `tmx.sha256` from the [release](https://github.com/sysinit-at/termelix/releases/tag/v0.5.1).
+Verify the checksum before running the script. It requires Bash and curl.
+
+```sh
+shasum -a 256 -c tmx.sha256
+chmod +x tmx
+./tmx version
+./tmx --help
+```
+
+For authenticated commands, set `TERMELIX_URL` to your server URL and supply a scoped API key
+through `TERMELIX_TOKEN`. Use a separate key per integration and grant only the hosts and scopes it needs.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). [Termix](https://github.com/Termix-SSH/Termix) itself is a separate
-project, Apache-2.0 licensed; this repo contains no Termix code (the React SPA is built from its
-own checkout and is not part of this tree).
+The server is distributed under the [MIT license](LICENSE). The [frontend fork](https://github.com/sysinit-at/termelix-frontend/blob/main/LICENSE)
+is separately licensed under Apache 2.0.

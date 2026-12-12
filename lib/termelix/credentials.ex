@@ -46,6 +46,39 @@ defmodule Termelix.Credentials do
     end
   end
 
+  @doc """
+  A credential ready to be *connected with*, or a typed refusal — the `Hosts.fetch_for_connect/2`
+  counterpart for a host's linked credential. `{:error, :locked}` only when a secret is
+  actually still sealed (mirrors `Hosts.sealed?/1`); `{:error, :not_found}` for a missing or
+  foreign-owned id, which callers treat as "nothing to apply" rather than a hard failure — a
+  dangling `credentialId` (e.g. a credential deleted outside `delete_credential/2`) must not
+  turn a host with its own secrets into a connect-time error.
+  """
+  @spec fetch_for_connect(integer() | nil, String.t()) ::
+          {:ok, SshCredential.t()} | {:error, :not_found | :locked}
+  def fetch_for_connect(id, user_id) do
+    case get_for_user(id, user_id) do
+      nil -> {:error, :not_found}
+      %SshCredential{} = cred -> if sealed?(cred), do: {:error, :locked}, else: {:ok, cred}
+    end
+  end
+
+  # Any encrypted column of `ssh_credentials` still holding an envelope after the decryption
+  # pass — same shape as `Termelix.Hosts.sealed?/1`, kept local since each context owns its
+  # table's encrypted-field list.
+  defp sealed?(cred) do
+    "ssh_credentials"
+    |> FieldCrypto.encrypted_fields()
+    |> Enum.any?(fn field ->
+      case Map.fetch(cred, String.to_existing_atom(field)) do
+        {:ok, value} -> FieldCrypto.envelope?(value)
+        :error -> false
+      end
+    end)
+  rescue
+    ArgumentError -> true
+  end
+
   @doc "A single credential owned by the user, secrets decrypted. Returns nil if not found/owned."
   @spec get_for_user(integer() | nil, String.t()) :: SshCredential.t() | nil
   def get_for_user(id, user_id) do

@@ -57,18 +57,41 @@ defmodule Termelix.TmuxTest do
         exec: {:direct, &fake_no_tmux/1}
       )
 
+    # A host whose remote text (a pane title, here) is not valid UTF-8 — the shape defect 29
+    # is about: one such host must not 500 the WHOLE overview, aggregate or single.
+    {:ok, bad_utf8_daemon} =
+      :ssh.daemon(0,
+        system_dir: String.to_charlist(dir),
+        user_passwords: [{~c"tester", ~c"secret"}],
+        auth_methods: ~c"password",
+        exec: {:direct, &fake_tmux_bad_utf8/1}
+      )
+
     on_exit(fn ->
       :ssh.stop_daemon(tmux_daemon)
       :ssh.stop_daemon(notmux_daemon)
+      :ssh.stop_daemon(bad_utf8_daemon)
       File.rm_rf(dir)
     end)
 
-    %{tmux_port: daemon_port(tmux_daemon), notmux_port: daemon_port(notmux_daemon)}
+    %{
+      tmux_port: daemon_port(tmux_daemon),
+      notmux_port: daemon_port(notmux_daemon),
+      bad_utf8_port: daemon_port(bad_utf8_daemon)
+    }
   end
 
   setup %{tmux_port: tmux_port} do
     {token, user} = register_and_login("alice", "correct horse battery staple")
     host_id = create_host(token, port: tmux_port, enable_tmux_monitor: true)
+
+    # `TmuxController.overview/2` answers from `Termelix.Tmux.Watcher`, so hitting it starts one.
+    # A watcher outlives the test that started it and keeps ticking, and its next tick reaches
+    # for a Repo whose sandbox owner is gone — a crash loop against the supervisor's restart
+    # intensity, surfacing in whichever unrelated test happens to be running at the time.
+    # Registered after the sandbox's own `on_exit`, so it runs before it.
+    on_exit(fn -> Termelix.Tmux.Watcher.stop_user_watchers(user.id) end)
+
     %{user: user, token: token, host_id: host_id}
   end
 
@@ -88,6 +111,16 @@ defmodule Termelix.TmuxTest do
              ]
     end
 
+    # ARCHITECTURE_REVIEW.md defect 29: one non-UTF-8 session/window/pane name made
+    # Jason.encode!/1 raise and 500 the overview for EVERY host, not just the odd one.
+    test "parse_sessions repairs a non-UTF-8 name into valid UTF-8" do
+      out = line(["work" <> <<0xFF>> <> "x", "1", "2", "1"])
+
+      assert [%{name: name}] = Tmux.parse_sessions(out)
+      assert String.valid?(name)
+      assert name == "work\u{FFFD}x"
+    end
+
     test "parse_windows groups by session, in order, active on '1'" do
       out =
         line(["work", "0", "1", "editor"]) <>
@@ -100,6 +133,14 @@ defmodule Termelix.TmuxTest do
                ],
                "play" => [%{index: 0, name: "main", active: true, panes: []}]
              }
+    end
+
+    test "parse_windows repairs a non-UTF-8 window name into valid UTF-8" do
+      out = line(["work", "0", "1", "auto" <> <<0xFF>> <> "renamed"])
+
+      assert %{"work" => [%{name: name}]} = Tmux.parse_windows(out)
+      assert String.valid?(name)
+      assert name == "auto\u{FFFD}renamed"
     end
 
     test "parse_panes keeps grouping fields and pane detail" do
@@ -120,6 +161,60 @@ defmodule Termelix.TmuxTest do
                  title: "title"
                }
              ]
+    end
+
+    test "parse_panes repairs non-UTF-8 command/path/title into valid UTF-8" do
+      out =
+        line([
+          "work",
+          "0",
+          "%0",
+          "0",
+          "1234",
+          "1",
+          "80",
+          "24",
+          "vi" <> <<0xFF>> <> "m",
+          "/home/" <> <<0xFF>>,
+          "bad" <> <<0xFF>> <> "title"
+        ])
+
+      assert [%{command: command, path: path, title: title}] = Tmux.parse_panes(out)
+      assert String.valid?(command) and String.valid?(path) and String.valid?(title)
+      assert command == "vi\u{FFFD}m"
+      assert path == "/home/\u{FFFD}"
+      assert title == "bad\u{FFFD}title"
+    end
+
+    # ARCHITECTURE_REVIEW.md defect 32: `split_fields/2` used to pad/truncate to the wanted
+    # field count instead of rejecting a mismatch, so a session name (the FIRST field, and
+    # tmux allows almost anything in one) carrying the separator shifted every field after it —
+    # landing attacker/renamer-controlled text in the `id` column a caller then feeds straight
+    # to `-t` on the next command.
+    test "a list-panes line with an extra separator is skipped, not shifted" do
+      good = line(["work", "0", "%0", "0", "1234", "1", "80", "24", "vim", "/home/x", "title"])
+
+      # A session named literally with the field separator in it: this line now splits into 12
+      # fields, not 11 — one too many, EXACTLY the shape a shifted parse used to accept.
+      poisoned =
+        line([
+          "evil#{Tmux.sep()}%99",
+          "0",
+          "%1",
+          "0",
+          "5678",
+          "1",
+          "80",
+          "24",
+          "bash",
+          "/root",
+          "t"
+        ])
+
+      # The good line still parses; the poisoned one is dropped whole — never partially, and
+      # never with "%99" (or anything else from the poisoned line) landing in `id`.
+      assert [%{sessionName: "work", id: "%0"}] = Tmux.parse_panes(good <> poisoned)
+      refute Enum.any?(Tmux.parse_panes(good <> poisoned), &(&1.id == "%99"))
     end
 
     test "attach_panes_to_windows folds panes into matching windows, stripping group fields" do
@@ -202,10 +297,49 @@ defmodule Termelix.TmuxTest do
 
       assert String.starts_with?(cmd, "/bin/sh -c ")
       assert String.ends_with?(cmd, " && exit")
-      assert cmd =~ "set -gq mouse on"
 
       script = cmd |> String.trim_trailing(" && exit") |> unwrap_script()
-      assert script =~ "attach-session -t '=work'"
+      assert script =~ "tmux attach-session -t '=work' \\; set-option -q -t '=work:' mouse on"
+      assert script =~ "\; set-option -q -t '=work:' history-limit 50000"
+    end
+
+    # Chaku #641: the options used to be `set -g` plus server-wide key bindings and a global
+    # hook, which rewrote the user's own tmux server for every other client on each attach.
+    for {label, build} <- [
+          attach: quote(do: Tmux.attach_command("work")),
+          new_or_attach: quote(do: elem(Tmux.new_or_attach_command("work"), 1)),
+          new_or_attach_cwd:
+            quote(do: elem(Tmux.new_or_attach_command("work", start_directory: "/srv"), 1))
+        ] do
+      test "#{label} touches only the target session, never global tmux state" do
+        script = unquote(build) |> String.trim_trailing(" && exit") |> unwrap_script()
+        tmux_args = script |> String.split("; tmux ", parts: 2) |> List.last()
+
+        refute tmux_args =~ ~r/(^|\s)-[a-zA-Z]*g/
+        refute tmux_args =~ "bind-key"
+        refute tmux_args =~ "set-hook"
+        refute tmux_args =~ ~r/set-clipboard|mode-keys|aggressive-resize/
+
+        sets = Regex.scan(~r/set-option [^\\]*/, tmux_args) |> Enum.map(&hd/1)
+        assert length(sets) == 2
+        assert Enum.all?(sets, &(&1 =~ "-t '=work:'"))
+      end
+    end
+
+    test "new_or_attach_command sets the options after the session exists" do
+      {:ok, cmd} = Tmux.new_or_attach_command("work", start_directory: "/srv")
+      script = cmd |> String.trim_trailing(" && exit") |> unwrap_script()
+
+      # A set-option before new-session would target a session that may not exist yet.
+      assert script =~
+               "tmux new-session -A -s 'work' -c '/srv' \\; set-option -q -t '=work:' mouse on"
+    end
+
+    test "a session name with a quote stays escaped in the option target" do
+      cmd = Tmux.attach_command("it's")
+      script = cmd |> String.trim_trailing(" && exit") |> unwrap_script()
+
+      assert script =~ "set-option -q -t '=it'\\''s:' mouse on"
     end
 
     test "search_command emits one marked capture-pane|grep block per pane, query escaped" do
@@ -215,11 +349,30 @@ defmodule Termelix.TmuxTest do
       assert String.starts_with?(cmd, "/bin/sh -c ")
 
       script = unwrap_script(cmd)
-      assert script =~ "echo ===TERMELIX-TMUX:pane:%0==="
-      assert script =~ "echo ===TERMELIX-TMUX:pane:%2==="
+      # The marker echo is single-quoted, same as the `-t` target right below it — an
+      # unescaped pane id would be script text, not shell-neutral data (ARCHITECTURE_REVIEW.md
+      # defect 30).
+      assert script =~ "echo '===TERMELIX-TMUX:pane:%0==='"
+      assert script =~ "echo '===TERMELIX-TMUX:pane:%2==='"
       assert script =~ "capture-pane -p -J -t '%0' -S -2000"
       assert script =~ "grep -n -i -F -- 'err'\\''or'"
       assert script =~ "head -50"
+    end
+
+    test "a pane id carrying a quote is escaped, not spliced into the script" do
+      # tmux ids are always `%N`, but the marker echo interpolates `pane.id` straight into the
+      # SCRIPT TEXT (unlike `tails_probe/0`'s `$__tp`, a shell variable substitution that is
+      # already quoted) — so an unescaped id would let its content change what /bin/sh runs
+      # here, not just what gets echoed (ARCHITECTURE_REVIEW.md defect 30).
+      id = "%0' ; echo PWNED #"
+      panes = [pane("work", 0, id, "vim")]
+      script = Tmux.search_command(panes, "x") |> unwrap_script()
+
+      # Escaped exactly the way `shell_escape/1` escapes everything else in this script (the
+      # `-t` target right below it, in particular) — not left bare.
+      expected_marker = Tmux.shell_escape("===TERMELIX-TMUX:pane:#{id}===")
+      assert script =~ "echo #{expected_marker}"
+      refute script =~ "echo ===TERMELIX-TMUX:pane:#{id}==="
     end
 
     test "metrics_command combines panes, ps, and gpu probes" do
@@ -305,6 +458,14 @@ defmodule Termelix.TmuxTest do
              ]
     end
 
+    test "parse_ps_output repairs a non-UTF-8 comm into valid UTF-8" do
+      out = "  10   1  2.5  1.0  512 cargo" <> <<0xFF>> <> "build\n"
+
+      assert [%{comm: comm}] = Tmux.parse_ps_output(out)
+      assert String.valid?(comm)
+      assert comm == "cargo\u{FFFD}build"
+    end
+
     test "parse_gpu_output accumulates memory per pid" do
       assert Tmux.parse_gpu_output("100, 512\n100, 256\n200, 64\nnoise\n") ==
                %{100 => 768, 200 => 64}
@@ -352,6 +513,15 @@ defmodule Termelix.TmuxTest do
              ] = matches
 
       assert String.length(capped) == 500
+    end
+
+    test "parse_search_output repairs non-UTF-8 match text into valid UTF-8" do
+      panes = [pane("work", 0, "%0", "vim")]
+      out = "===TERMELIX-TMUX:pane:%0===\n3:bad" <> <<0xFF>> <> "match\n"
+
+      {[%{text: text}], _hit_cap} = Tmux.parse_search_output(out, panes)
+      assert String.valid?(text)
+      assert text == "bad\u{FFFD}match"
     end
   end
 
@@ -469,6 +639,14 @@ defmodule Termelix.TmuxTest do
       assert Tmux.parse_tails("") == %{}
     end
 
+    test "parse_tails repairs a non-UTF-8 screen into valid UTF-8" do
+      text = "===TERMELIX-TMUX:pane:%0===\nbad" <> <<0xFF>> <> "line\n"
+
+      assert %{"%0" => tail} = Tmux.parse_tails(text)
+      assert String.valid?(tail)
+      assert tail == "bad\u{FFFD}line"
+    end
+
     test "enriches panes and sessions with activity status from ps", %{user: user, host_id: id} do
       host = Hosts.get_for_user(id, user.id)
       assert {:ok, %{sessions: sessions}} = Tmux.overview(host, user.id)
@@ -570,6 +748,33 @@ defmodule Termelix.TmuxTest do
       host = Enum.find(resp["hosts"], &(&1["hostId"] == id))
       assert host["available"] == true
       assert "work" in Enum.map(host["sessions"], & &1["name"])
+    end
+
+    # ARCHITECTURE_REVIEW.md defect 29, end to end: one host's pane title/tail carrying an
+    # invalid byte must not take down the JSON response for every OTHER host's data riding
+    # along in the same aggregate.
+    test "still returns 200 when one host's data carries invalid bytes", %{
+      user: user,
+      token: token,
+      bad_utf8_port: bad_utf8_port
+    } do
+      bad_id = create_host(token, port: bad_utf8_port, enable_tmux_monitor: true)
+
+      resp =
+        user |> user_conn() |> TmuxController.overview_all(%{}) |> json_response(200)
+
+      host = Enum.find(resp["hosts"], &(&1["hostId"] == bad_id))
+      assert host["available"] == true
+
+      title =
+        host["sessions"]
+        |> Enum.flat_map(& &1["windows"])
+        |> Enum.flat_map(& &1["panes"])
+        |> Enum.find(&(&1["id"] == "%0"))
+        |> Map.fetch!("title")
+
+      assert String.valid?(title)
+      assert title == "bad\u{FFFD}title"
     end
   end
 
@@ -933,6 +1138,33 @@ defmodule Termelix.TmuxTest do
 
   # A host without tmux: every command fails (OTP delivers the error as stderr + non-zero exit).
   defp fake_no_tmux(_command), do: {:error, "sh: tmux: command not found"}
+
+  # A single-pane overview whose PANE TITLE carries a raw invalid byte, exactly what a real
+  # tmux relays verbatim from an OSC title-set escape or an odd locale. Everything else mirrors
+  # `overview_fixture/0`'s shape closely enough to reach `enrich_pane/3` and out through the
+  # controller's JSON response.
+  defp fake_tmux_bad_utf8(command) do
+    cmd = command |> to_string() |> unwrap_script()
+    bad_title = "bad" <> <<0xFF>> <> "title"
+    bad_tail = "bad" <> <<0xFF>> <> "tail"
+
+    if String.contains?(cmd, "TERMELIX-TMUX:version") do
+      {:ok,
+       "===TERMELIX-TMUX:version===\ntmux 3.4\n" <>
+         "===TERMELIX-TMUX:sessions===\n" <>
+         line(["odd", "1710000000", "1710000500", "1"]) <>
+         "===TERMELIX-TMUX:windows===\n" <>
+         line(["odd", "0", "1", "main"]) <>
+         "===TERMELIX-TMUX:panes===\n" <>
+         line(["odd", "0", "%0", "0", "1234", "1", "80", "24", "vim", "/home/x", bad_title]) <>
+         "===TERMELIX-TMUX:ps===\n" <>
+         "  1234     1 42.0  2.0  8000 vim\n" <>
+         "===TERMELIX-TMUX:tails===\n" <>
+         "===TERMELIX-TMUX:pane:%0===\n" <> bad_tail <> "\n"}
+    else
+      {:ok, ""}
+    end
+  end
 
   # --- helpers ----------------------------------------------------------------
 

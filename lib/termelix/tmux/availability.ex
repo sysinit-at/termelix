@@ -99,13 +99,16 @@ defmodule Termelix.Tmux.Availability do
   end
 
   defp create_table do
-    :ets.new(@table, [
-      :named_table,
-      :public,
-      :set,
-      read_concurrency: true,
-      write_concurrency: true
-    ])
+    :ets.new(
+      @table,
+      [
+        :named_table,
+        :public,
+        :set,
+        {:read_concurrency, true},
+        {:write_concurrency, true}
+      ] ++ Termelix.EtsOwner.heir_opt()
+    )
 
     :ok
   rescue

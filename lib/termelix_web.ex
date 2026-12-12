@@ -17,7 +17,12 @@ defmodule TermelixWeb do
   those modules here.
   """
 
-  def static_paths, do: ~w(assets fonts images favicon.ico robots.txt)
+  def static_paths, do: ~w(assets fonts) ++ public_paths()
+
+  def public_paths do
+    ~w(icons images favicon.ico full-icon.png icon-mac.png icon.icns
+       icon.ico icon.png icon.svg manifest.json pdf.worker.min.js sw.js robots.txt)
+  end
 
   def router do
     quote do

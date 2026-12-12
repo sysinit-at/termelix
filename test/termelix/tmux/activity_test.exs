@@ -153,6 +153,83 @@ defmodule Termelix.Tmux.ActivityTest do
     end
   end
 
+  describe "ground truth from an agent hook outranks the heuristic" do
+    test ":ready is the signal the heuristic cannot produce — and it rides on :agent_phase,
+          NOT a new state" do
+      # The crux of the whole design: a turn that ENDED looks identical to one still working from
+      # the outside (a live process, no CPU). Only the hook knows. And it must map to `:working`,
+      # not a seventh state, so `notable?/2`, `states/0` and the SPA classifier stay untouched.
+      verdict = Activity.classify(%{argv: "claude", cpu_delta: 0.0, hook: %{phase: :ready}})
+      assert verdict.state == :working
+      assert verdict.agent_phase == :ready
+      assert verdict.confidence == :high
+      assert [evidence] = verdict.evidence
+      assert evidence =~ "ready"
+      assert :ready not in Activity.states()
+    end
+
+    test ":awaiting_approval maps to :awaiting_input so the inbox and fast poll react" do
+      verdict =
+        Activity.classify(%{argv: "claude", hook: %{phase: :awaiting_approval, tool: "Bash"}})
+
+      assert verdict.state == :awaiting_input
+      assert verdict.agent_phase == :awaiting_approval
+      assert [evidence] = verdict.evidence
+      assert evidence =~ "approval"
+      # The tool rides along in the evidence when present.
+      assert evidence =~ "Bash"
+    end
+
+    test ":working and :crashed carry their phase and the right state" do
+      working = Activity.classify(%{argv: "claude", hook: %{phase: :working, tool: "Edit"}})
+      assert working.state == :working
+      assert working.agent_phase == :working
+
+      crashed = Activity.classify(%{argv: "claude", hook: %{phase: :crashed}})
+      assert crashed.state == :crashed
+      assert crashed.agent_phase == :crashed
+    end
+
+    test "a hook outranks a real prompt on screen — the tool told us what the screen only hints" do
+      # A `Notification` hook and a `[y/N]` on screen are the same moment; the hook is the
+      # authority, and it says approval rather than making us re-derive it from redrawn text.
+      verdict =
+        Activity.classify(%{
+          screen_tail: "Do you want to proceed? [y/N]",
+          hook: %{phase: :ready}
+        })
+
+      assert verdict.agent_phase == :ready
+      assert verdict.state == :working
+    end
+
+    test "a malformed or absent hook is ignored — the heuristic runs unchanged" do
+      # `valid_hook/1` is shape-only; a junk phase must not hijack the verdict.
+      for bad <- [nil, %{}, %{phase: :bogus}, %{tool: "x"}, "hook"] do
+        verdict = Activity.classify(%{argv: "cargo build", cpu_delta: 90.0, hook: bad})
+        assert verdict.state == :running, inspect(bad)
+        assert verdict.agent_phase == nil
+      end
+    end
+
+    test "every existing heuristic verdict still carries agent_phase: nil" do
+      observations = [
+        %{screen_tail: "Continue? [y/N]"},
+        %{argv: "cargo", cpu_delta: 90.0},
+        %{argv: "cargo", cpu_delta: 0.0, hash_stable?: true},
+        %{argv: "bash", last_exit_status: 0},
+        %{argv: "bash", last_exit_status: 2},
+        %{argv: "bash"},
+        %{}
+      ]
+
+      for observation <- observations do
+        assert Map.fetch!(Activity.classify(observation), :agent_phase) == nil,
+               inspect(observation)
+      end
+    end
+  end
+
   describe "totality" do
     test "every state is reachable and classify/1 never raises on junk" do
       assert length(Activity.states()) == 6

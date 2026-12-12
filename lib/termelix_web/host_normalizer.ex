@@ -10,10 +10,11 @@ defmodule TermelixWeb.HostNormalizer do
   """
 
   alias Termelix.Hosts
+  alias Termelix.Hosts.ProxyChain
 
   # Secrets never sent to the browser (stripSensitiveFields).
   @secret_fields ~w(key keyPassword autostartKey autostartKeyPassword password sudoPassword
-                    socks5Password autostartPassword)a
+                    socks5Password autostartPassword socks5ProxyChainSecrets)a
 
   # Secrets that a JSON blob must never carry either.
   #
@@ -26,7 +27,9 @@ defmodule TermelixWeb.HostNormalizer do
   @blob_secret_keys ~w(sudoPassword password keyPassword)
 
   # JSON blob fields → parsed; value is the fallback when null/blank/invalid.
-  @json_array_fields ~w(tunnelConnections jumpHosts quickActions socks5ProxyChain portKnockSequence)a
+  # `socks5ProxyChain` is not in this list: its nodes carry a secret, so it goes through
+  # `ProxyChain.public_nodes/1` instead (see `normalize_proxy_chain/1`).
+  @json_array_fields ~w(tunnelConnections jumpHosts quickActions portKnockSequence)a
   @json_object_fields ~w(statsConfig terminalConfig)a
 
   @doc "Transform a decrypted `Host` struct into a JSON-ready map."
@@ -38,7 +41,9 @@ defmodule TermelixWeb.HostNormalizer do
     |> add_presence_booleans()
     |> Map.drop(@secret_fields)
     |> normalize_tags()
+    |> normalize_force_keyboard_interactive()
     |> parse_json_blobs()
+    |> normalize_proxy_chain()
     |> scrub_blob_secrets()
     |> normalize_legacy_protocol()
     |> apply_ssh_port_default()
@@ -76,6 +81,7 @@ defmodule TermelixWeb.HostNormalizer do
     |> Map.put(:hasKeyPassword, present?(map[:keyPassword]))
     |> Map.put(:hasPassword, present?(map[:password]))
     |> Map.put(:hasSudoPassword, present?(map[:sudoPassword]))
+    |> Map.put(:hasSocks5Password, present?(map[:socks5Password]))
   end
 
   # Runs AFTER `parse_json_blobs/1`, so the blobs are decoded by now.
@@ -111,6 +117,21 @@ defmodule TermelixWeb.HostNormalizer do
   defp secret_key?(key) when is_binary(key), do: key in @blob_secret_keys
   defp secret_key?(_key), do: false
 
+  # The chain's node passwords are write-only like every other secret. Each node gets a
+  # `hasPassword` presence flag instead. A row saved before the passwords moved to the encrypted
+  # `socks5ProxyChainSecrets` column still has them in the clear here, and they must not leak on
+  # read while it waits for `Termelix.Hosts.ChainSecretMigration`.
+  defp normalize_proxy_chain(map) do
+    Map.put(map, :socks5ProxyChain, ProxyChain.public_nodes(map[:socks5ProxyChain]))
+  end
+
+  # The column is TEXT holding "true"/"false". It went out on the wire as that string, which every
+  # JS reader treats as truthy, so the SPA showed "false" as ON and saved it back as ON (Chaku
+  # #640). A real boolean is what the SPA type, the SPA editor and the macOS client all expect.
+  defp normalize_force_keyboard_interactive(map) do
+    Map.put(map, :forceKeyboardInteractive, map[:forceKeyboardInteractive] in ["true", "1", true])
+  end
+
   defp normalize_tags(map) do
     tags =
       case map[:tags] do
@@ -135,8 +156,13 @@ defmodule TermelixWeb.HostNormalizer do
     end)
   end
 
+  # One port leaves the server. `normalize_legacy_protocol/1` has already made `port` the port
+  # an SSH connection dials, so `sshPort` repeats it. Reporting the stored `ssh_port` instead
+  # showed 22 for a row with `port = 2222` and the column default in `ssh_port` (rows from a
+  # Termix database, or from an import file that carried both). The editor loads `sshPort`, so
+  # the next save moved such a host to port 22.
   defp apply_ssh_port_default(map) do
-    Map.put(map, :sshPort, map[:sshPort] || map[:port] || 22)
+    Map.put(map, :sshPort, map[:port] || 22)
   end
 
   defp parse_json(value, fallback) when is_binary(value) and value != "" do

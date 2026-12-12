@@ -255,6 +255,40 @@ defmodule TermelixWeb.FileManagerMetaFlowTest do
     assert [%{"path" => "/secret"}] = list_meta(alice, "/host/file_manager/shortcuts", host_id)
   end
 
+  test "adding metadata against a host you don't own is a 404, and inserts nothing", %{
+    conn: _c
+  } do
+    {alice, _} = register_and_login("alice")
+    {bob, _} = register_and_login("bob")
+    bobs_host = create_host(bob)
+
+    for path <- [
+          "/host/file_manager/recent",
+          "/host/file_manager/pinned",
+          "/host/file_manager/shortcuts"
+        ] do
+      # Bob's own host: `hostId` is well-formed and exists, just not Alice's.
+      assert %{"error" => "Host not found or access denied"} =
+               authed(alice)
+               |> post_json(path, %{hostId: bobs_host, path: "/secret"})
+               |> json_response(404)
+
+      # A hostId that doesn't exist at all takes the same 404, not a foreign-key crash.
+      assert %{"error" => "Host not found or access denied"} =
+               authed(alice)
+               |> post_json(path, %{hostId: 999_999_999, path: "/secret"})
+               |> json_response(404)
+    end
+
+    # Neither attempt inserted a row for Alice or for Bob.
+    assert [] == list_meta(alice, "/host/file_manager/recent", bobs_host)
+    assert [] == list_meta(alice, "/host/file_manager/pinned", bobs_host)
+    assert [] == list_meta(alice, "/host/file_manager/shortcuts", bobs_host)
+    assert [] == list_meta(bob, "/host/file_manager/recent", bobs_host)
+    assert [] == list_meta(bob, "/host/file_manager/pinned", bobs_host)
+    assert [] == list_meta(bob, "/host/file_manager/shortcuts", bobs_host)
+  end
+
   test "the metadata endpoints require authentication", %{conn: conn} do
     assert %{"error" => "Missing authentication token"} =
              conn |> get("/host/file_manager/recent?hostId=1") |> json_response(401)
