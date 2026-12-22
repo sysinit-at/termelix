@@ -53,7 +53,8 @@ defmodule Termelix.AccessTickets do
   @doc """
   Mint a ticket, authorizing the minter through `Rbac.can_manage_host_sharing/2` (owner, a `manage`
   grant, or admin bypass). `owner_id` is ALWAYS the host owner, so the derived key minted at
-  redemption passes `ApiKeys.allows_host?`; `created_by` is the minter.
+  redemption passes `ApiKeys.allows_host?`; `created_by` is the minter. A ticket minted on a
+  time-limited grant ends with the grant.
 
   `attrs` (string or atom keys): `hostId`, `scopes` (list), `durationSeconds`, optional `maxUses`
   (absent ⇒ unlimited), optional `label`. Duration and uses are capped at the live policy inside
@@ -72,7 +73,7 @@ defmodule Termelix.AccessTickets do
   def mint(%User{} = minter, attrs) do
     with {:ok, host_id} <- fetch_int(attrs, ["hostId", :hostId, "host_id", :host_id]),
          %Host{} = host <- fetch_host(host_id),
-         :ok <- authorize_manage(minter, host_id),
+         {:ok, authority} <- authorize_manage(minter, host_id),
          {:ok, scopes} <- validate_scopes(attrs),
          {:ok, duration} <- fetch_duration(attrs) do
       create_ticket(%{
@@ -80,7 +81,7 @@ defmodule Termelix.AccessTickets do
         created_by: minter.id,
         host_id: host_id,
         scopes: scopes,
-        duration_seconds: duration,
+        duration_seconds: Rbac.cap_duration(authority, duration),
         max_uses: fetch_uses(attrs),
         label: string_or_nil(get(attrs, ["label", :label]))
       })
@@ -482,9 +483,9 @@ defmodule Termelix.AccessTickets do
   end
 
   defp authorize_manage(minter, host_id) do
-    case Rbac.can_manage_host_sharing(minter, host_id) do
-      {true, _owner?} -> :ok
-      {false, _owner?} -> {:error, :forbidden}
+    case Rbac.sharing_authority(minter, host_id) do
+      :none -> {:error, :forbidden}
+      authority -> {:ok, authority}
     end
   end
 

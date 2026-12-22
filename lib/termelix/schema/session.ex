@@ -5,6 +5,7 @@ defmodule Termelix.Schema.Session do
   @primary_key {:id, :string, autogenerate: false}
   schema "sessions" do
     field :userId, :string, source: :user_id
+    # NOT NULL in the database and always "". Never store the token here.
     field :jwtToken, :string, source: :jwt_token
     field :deviceType, :string, source: :device_type
     field :deviceInfo, :string, source: :device_info

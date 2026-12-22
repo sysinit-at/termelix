@@ -8,7 +8,7 @@ defmodule TermelixWeb.UserController do
   import TermelixWeb.ControllerHelpers,
     only: [auth_session_id: 1, client_ip: 1, login_protection_refusal: 2]
 
-  alias Termelix.{Accounts, LoginProtection, RateLimiter, WsTickets}
+  alias Termelix.{Accounts, LoginProtection, RateLimiter, Revocation, WsTickets}
 
   # Scopes a `POST /users/ws-ticket` request may mint a WebSocket ticket for. Each maps to a
   # `"#{scope}_ws"` Phoenix.Token salt the matching WS-upgrade controller verifies.
@@ -108,17 +108,9 @@ defmodule TermelixWeb.UserController do
 
   defp do_login(conn, ip, username, password, remember_me) do
     case Accounts.authenticate(username, password) do
-      {:error, :not_found} ->
-        RateLimiter.record_login_failure(ip, username)
-        LoginProtection.record_failure(ip, username)
-        error(conn, 401, "Invalid username or password")
-
-      {:error, :external_auth} ->
-        RateLimiter.record_login_failure(ip, username)
-        LoginProtection.record_failure(ip, username)
-        error(conn, 403, "This user uses external authentication")
-
-      {:error, :invalid} ->
+      # One answer for all three (`:not_found`, `:external_auth`, `:invalid`): a different one
+      # would tell an anonymous caller which usernames exist.
+      {:error, _reason} ->
         RateLimiter.record_login_failure(ip, username)
         LoginProtection.record_failure(ip, username)
         error(conn, 401, "Invalid username or password")
@@ -178,14 +170,22 @@ defmodule TermelixWeb.UserController do
 
   # POST /users/logout
   def logout(conn, _params) do
+    user_id = conn.assigns.current_user.id
+
     case conn.assigns[:jwt_claims] do
-      %{"sessionId" => sid} when is_binary(sid) -> Accounts.revoke_session(sid)
-      _ -> Accounts.revoke_all_sessions(conn.assigns.current_user.id)
+      %{"sessionId" => sid} when is_binary(sid) ->
+        # Row first, connections second, as in `UserSessionController.revoke_session/2`. The
+        # shells and tunnels of the user's other sessions stay.
+        Accounts.revoke_session(sid)
+        Revocation.revoke_session(user_id, sid)
+
+      _ ->
+        Accounts.revoke_all_sessions(user_id)
     end
 
     # Every step-up grace of the account goes on logout, not only this session's: logging out
     # is a "stop trusting me" signal, and a grace is the cheapest thing to earn back.
-    Termelix.StepUp.revoke_user(conn.assigns.current_user.id)
+    Termelix.StepUp.revoke_user(user_id)
 
     conn
     |> clear_jwt_cookie()

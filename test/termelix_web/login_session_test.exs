@@ -33,6 +33,19 @@ defmodule TermelixWeb.LoginSessionTest do
     end
   end
 
+  describe "the stored session row" do
+    # A backup of the database must not hold tokens that sign in.
+    test "never holds the token, neither at login nor after a refresh", %{user: user} do
+      {:ok, token, _ttl} = Accounts.issue_login_session(user, "web", "test", false)
+      {:ok, %{claims: %{"sessionId" => sid}}} = Accounts.verify_token(token)
+      assert Repo.get(Session, sid).jwtToken == ""
+
+      assert {:ok, refreshed, _ttl} = Termelix.Sessions.refresh_token(user.id, sid)
+      assert Repo.get(Session, sid).jwtToken == ""
+      assert {:ok, _} = Accounts.verify_token(refreshed)
+    end
+  end
+
   describe "remember_me_days" do
     test "sets the remember-me lifetime", %{conn: conn} do
       Settings.put_value("remember_me_days", "7")

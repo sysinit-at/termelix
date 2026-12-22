@@ -219,6 +219,25 @@ defmodule TermelixWeb.EventControllerTest do
     :gen_tcp.close(socket)
   end
 
+  test "ending one sign-in closes the stream it opened and no other", ctx do
+    other_token = login(ctx.port, ctx.user.username, "password-123-abc")
+    {:ok, %{claims: %{"sessionId" => sid}}} = Accounts.verify_token(ctx.token)
+
+    {:ok, mine} = connect(ctx.port, ctx.token)
+    assert seen = read_until(mine, ~r/event: ready/, 5_000)
+    {:ok, other} = connect(ctx.port, other_token)
+    assert other_seen = read_until(other, ~r/event: ready/, 5_000)
+
+    Accounts.revoke_session(sid)
+    Termelix.Revocation.revoke_session(ctx.user.id, sid)
+
+    assert read_until(mine, ~r/event: revoked[\s\S]*\r\n0\r\n\r\n/, 5_000, seen)
+    refute read_until(other, ~r/event: revoked/, 800, other_seen)
+
+    :gen_tcp.close(mine)
+    :gen_tcp.close(other)
+  end
+
   test "an endpoint drain ends the stream promptly, not at the drain timeout", ctx do
     # The listener from `setup_all` is shared by every test here, so this one drains a listener
     # of its own — same plug, same code path, same defaults.

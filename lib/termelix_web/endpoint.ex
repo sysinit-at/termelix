@@ -84,7 +84,9 @@ defmodule TermelixWeb.Endpoint do
       # `uploadFileStream` passes this parser and is parsed by the router's `:upload` pipeline
       # after `:authenticated` (see `TermelixWeb.MultipartParser`).
       TermelixWeb.MultipartParser,
-      :json
+      # Plug's default is 1 MB since 1.21. `writeFile` sends the text of a file as JSON, so
+      # that default would refuse to save a text file above 1 MB.
+      {:json, length: 8_000_000}
     ],
     pass: ["*/*"],
     json_decoder: Phoenix.json_library()

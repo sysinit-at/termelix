@@ -6,8 +6,8 @@ defmodule TermelixWeb.RbacController do
 
   Admin-gated actions (roles CRUD, the permissions catalog, user-role assign/remove) require
   `conn.assigns.current_user.isAdmin`; a non-admin gets `403 {error: "Admin access required"}`.
-  Host-sharing actions instead gate on `Rbac.can_manage_host_sharing/2` (owner, a live `manage`
-  grant, or admin bypass).
+  Host-sharing actions instead gate on `Rbac.sharing_authority/2` (owner, a live `manage`
+  grant, or admin bypass). What a holder of a grant hands on ends no later than that grant.
 
   `list_roles/2` is the one route that is deliberately NOT admin-gated: the share modal calls
   it to populate its "grant which role" dropdown for every host owner. It scopes its response
@@ -23,6 +23,8 @@ defmodule TermelixWeb.RbacController do
   alias Termelix.Rbac
 
   @share_levels Rbac.share_levels()
+
+  @own_access_message "You may not change your own access to this host"
 
   # --- roles ----------------------------------------------------------------
 
@@ -294,10 +296,12 @@ defmodule TermelixWeb.RbacController do
            {:targets, parse_share_targets(params["targets"])},
          level = Map.get(params, "permissionLevel", "connect"),
          {:level, true} <- {:level, level in @share_levels},
-         {:allowed, {true, _owner}} <- {:allowed, Rbac.can_manage_host_sharing(user, host_id)},
+         {:allowed, authority} when authority != :none <-
+           {:allowed, Rbac.sharing_authority(user, host_id)},
          {:found, %{} = host} <- {:found, Rbac.get_host(host_id)},
-         :ok <- validate_targets(targets, host.userId) do
-      expires_at = expiry_from_duration(params["durationHours"])
+         :ok <- validate_targets(targets, host.userId),
+         :ok <- refuse_self_target(authority, targets, user.id) do
+      expires_at = Rbac.cap_expiry(authority, expiry_from_duration(params["durationHours"]))
 
       results =
         Enum.map(targets, fn t ->
@@ -338,7 +342,7 @@ defmodule TermelixWeb.RbacController do
         |> put_status(400)
         |> json(%{error: "Invalid permission level", validLevels: @share_levels})
 
-      {:allowed, {false, _}} ->
+      {:allowed, :none} ->
         error(conn, 403, "You may not share this host")
 
       {:found, nil} ->
@@ -374,19 +378,17 @@ defmodule TermelixWeb.RbacController do
     host_id = to_int(id)
     access_id = to_int(access_id_param)
 
-    cond do
-      is_nil(host_id) or is_nil(access_id) ->
-        error(conn, 400, "Invalid ID")
-
-      not manage_allowed?(user, host_id) ->
-        error(conn, 403, "You may not manage sharing on this host")
-
-      true ->
-        do_update_host_access(conn, host_id, access_id, params)
+    if is_nil(host_id) or is_nil(access_id) do
+      error(conn, 400, "Invalid ID")
+    else
+      case Rbac.sharing_authority(user, host_id) do
+        :none -> error(conn, 403, "You may not manage sharing on this host")
+        authority -> do_update_host_access(conn, authority, host_id, access_id, params)
+      end
     end
   end
 
-  defp do_update_host_access(conn, host_id, access_id, params) do
+  defp do_update_host_access(conn, authority, host_id, access_id, params) do
     has_level = Map.has_key?(params, "permissionLevel")
     has_duration = Map.has_key?(params, "durationHours")
     level = params["permissionLevel"]
@@ -406,21 +408,53 @@ defmodule TermelixWeb.RbacController do
             error(conn, 404, "Access grant not found")
 
           grant ->
+            expires_at =
+              if has_duration,
+                do: Rbac.cap_expiry(authority, expiry_from_duration(params["durationHours"])),
+                else: grant.expiresAt
+
             update =
               %{}
               |> put_if(has_level, :permissionLevel, level)
-              |> put_if(has_duration, :expiresAt, expiry_from_duration(params["durationHours"]))
+              |> put_if(has_duration, :expiresAt, expires_at)
 
-            Rbac.update_host_access_grant(access_id, host_id, update)
+            case check_grant_update(
+                   authority,
+                   conn.assigns.current_user_id,
+                   grant,
+                   level,
+                   expires_at
+                 ) do
+              :ok ->
+                Rbac.update_host_access_grant(access_id, host_id, update)
 
-            json(conn, %{
-              success: true,
-              message: "Access updated",
-              expiresAt: update[:expiresAt] || grant.expiresAt
-            })
+                json(conn, %{success: true, message: "Access updated", expiresAt: expires_at})
+
+              {:error, message} ->
+                error(conn, 403, message)
+            end
         end
     end
   end
+
+  # The two ways around `Rbac.cap_expiry/2` that a holder of a time-limited `manage` grant had
+  # left: editing their own grant, and raising the level of a grant that outlasts theirs (one to
+  # a role they are in, for example) without naming a duration.
+  defp check_grant_update({:grant, _own} = authority, user_id, grant, level, expires_at) do
+    cond do
+      grant.userId == user_id ->
+        {:error, @own_access_message}
+
+      is_binary(level) and Rbac.raises_level?(grant.permissionLevel, level) and
+          Rbac.cap_expiry(authority, expires_at) != expires_at ->
+        {:error, "You may not raise access that lasts longer than your own"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_grant_update(_owner_or_admin, _user_id, _grant, _level, _expires_at), do: :ok
 
   # DELETE /rbac/host/:id/access/:accessId
   def revoke_host_access(conn, %{"id" => id, "accessId" => access_id_param}) do
@@ -480,6 +514,15 @@ defmodule TermelixWeb.RbacController do
       end
     end)
   end
+
+  # A share to oneself is a second grant, which stays when the owner withdraws the first.
+  defp refuse_self_target({:grant, _own}, targets, user_id) do
+    if Enum.any?(targets, &(&1.type == :user and &1.id == user_id)),
+      do: {:error, 403, %{error: @own_access_message}},
+      else: :ok
+  end
+
+  defp refuse_self_target(_owner_or_admin, _targets, _user_id), do: :ok
 
   defp check_target(%{type: :user, id: id}, owner_id) do
     cond do

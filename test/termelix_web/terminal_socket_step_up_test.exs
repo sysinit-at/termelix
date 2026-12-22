@@ -10,7 +10,8 @@ defmodule TermelixWeb.TerminalSocketStepUpTest do
   """
   use Termelix.DataCase, async: false
 
-  alias Termelix.{Accounts, Hosts, Settings, StepUp}
+  alias Termelix.{Accounts, Hosts, Repo, Settings, StepUp}
+  alias Termelix.Schema.Session
   alias Termelix.Terminal.SessionManager
   alias TermelixWeb.TerminalSocket
 
@@ -62,6 +63,22 @@ defmodule TermelixWeb.TerminalSocketStepUpTest do
         enableTmuxShell: false,
         requireWebApproval: true
       })
+
+    # The sign-ins the tests connect as. The socket checks the row before it opens a shell.
+    now = DateTime.utc_now()
+
+    for sid <- ["s1", "laptop", "stolen", "phone"] do
+      Repo.insert!(%Session{
+        id: sid,
+        userId: user.id,
+        jwtToken: "",
+        deviceType: "web",
+        deviceInfo: "test",
+        createdAt: DateTime.to_iso8601(now),
+        expiresAt: now |> DateTime.add(3600, :second) |> DateTime.to_iso8601(),
+        lastActiveAt: DateTime.to_iso8601(now)
+      })
+    end
 
     Settings.put_value("human_step_up_enabled", "true")
     %{user: user, host: host}

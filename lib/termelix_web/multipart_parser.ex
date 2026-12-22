@@ -4,7 +4,8 @@ defmodule TermelixWeb.MultipartParser do
 
   `Plug.Parsers` in `TermelixWeb.Endpoint` runs before routing and before authentication, so
   its limit applies to every request, signed in or not, and Plug writes every file part to a
-  temp file while it reads. The limit there is Plug's 8 MB default.
+  temp file while it reads. The limits there are Plug's defaults: 8 MB for the files and 1 MB
+  for the form fields, which stay in memory.
 
   The one route that takes large multipart bodies, `uploadFileStream`, is left unparsed here:
   its `:upload` router pipeline parses it after `:authenticated`, with the 4 GB limit. When

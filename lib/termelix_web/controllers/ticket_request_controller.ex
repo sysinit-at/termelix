@@ -69,6 +69,9 @@ defmodule TermelixWeb.TicketRequestController do
       {:error, :forbidden} ->
         error(conn, 403, "Not your request")
 
+      {:error, :access_ended} ->
+        error(conn, 403, "You no longer have access to this host")
+
       {:error, :not_approved} ->
         error(conn, 409, "This request is not approved")
 

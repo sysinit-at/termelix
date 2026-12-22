@@ -214,6 +214,17 @@ defmodule TermelixWeb.TunnelController do
           {:error, _} -> conn
         end
 
+      # One sign-in ended: only the stream it opened ends with it.
+      {:session_revoked, ^user_id, sid} ->
+        if sid == auth_session_id(conn) do
+          case Plug.Conn.chunk(conn, revoked_frame(:session_revoked)) do
+            {:ok, conn} -> conn
+            {:error, _} -> conn
+          end
+        else
+          stream_loop(conn, user_id)
+        end
+
       # The revocation topic is node-wide, so other users' revocations land here too. Drained
       # rather than left in the mailbox, and explicitly NOT treated as a status change: matching
       # them loosely is how this endpoint would silently go back to recomputing on every event.

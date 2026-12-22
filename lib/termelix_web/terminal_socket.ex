@@ -57,6 +57,10 @@ defmodule TermelixWeb.TerminalSocket do
   # `cd` (and the shell's own prompt setup) time to land — the Node backend's 300ms.
   @execute_command_delay_ms 300
 
+  # The frames that give this socket a shell. The upgrade checked the auth session once, and the
+  # socket can outlive it, so these check it again.
+  @session_frames ~w(connectToHost attachSession resumeBinding)
+
   # Server → client frames introduced after the shipped SPA was built. See the moduledoc: these
   # are pushed only to a client that named them in `supports`.
   @gated_frames ~w(bindingResumed stepUpRequired)
@@ -93,6 +97,7 @@ defmodule TermelixWeb.TerminalSocket do
     # Logger metadata lives in the process dictionary, so it tags every later log line this
     # socket emits (session/host are added once connect resolves them).
     Logger.metadata(user_id: Map.get(state, :user_id))
+    Phoenix.PubSub.subscribe(Termelix.PubSub, Termelix.Revocation.topic())
     {:ok, state}
   end
 
@@ -102,7 +107,10 @@ defmodule TermelixWeb.TerminalSocket do
       {:ok, %{"type" => type} = msg} ->
         data = frame_data(type, msg["data"])
         state = note_activity(type, state)
-        dispatch(type, data, merge_supports(state, data))
+
+        if type in @session_frames and signed_out?(state),
+          do: close_revoked(state),
+          else: dispatch(type, data, merge_supports(state, data))
 
       _ ->
         {:push, error_frame("Invalid JSON"), state}
@@ -241,6 +249,21 @@ defmodule TermelixWeb.TerminalSocket do
     {:stop, reason, forget_session(state)}
   end
 
+  # Signed out, here or from another device (`Termelix.Revocation`). The upgrade is what this
+  # socket was authorized by, so it ends with the sign-in.
+  def handle_info({:revoked, user_id, _reason}, %{user_id: user_id} = state),
+    do: close_revoked(state)
+
+  def handle_info(
+        {:session_revoked, user_id, sid},
+        %{user_id: user_id, auth_session_id: sid} = state
+      ) do
+    # The sweep that follows the broadcast can miss a session this process was still opening
+    # when it ran, so stop this sign-in's sessions from here as well.
+    SessionManager.stop_auth_session(user_id, sid)
+    close_revoked(state)
+  end
+
   # The `resumeBinding` probe answered (see `resume_binding/2`).
   def handle_info({ref, probe}, %{pending_resume: %{ref: ref} = pending} = state) do
     Process.demonitor(ref, [:flush])
@@ -258,6 +281,16 @@ defmodule TermelixWeb.TerminalSocket do
   # and survives for the expiry window so the client can reattach.
   @impl true
   def terminate(_reason, _state), do: :ok
+
+  # A session id is absent for a token without one, which has no row to check.
+  defp signed_out?(%{auth_session_id: sid}) when is_binary(sid),
+    do: not Termelix.Accounts.session_live?(sid)
+
+  defp signed_out?(_state), do: false
+
+  # 1008 is the policy code: the SPA shows "please re-login" and does not reconnect.
+  defp close_revoked(state),
+    do: {:stop, :normal, {1008, "Signed out"}, forget_session(state)}
 
   # --- dispatch -------------------------------------------------------------
 

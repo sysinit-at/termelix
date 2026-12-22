@@ -106,6 +106,41 @@ defmodule Termelix.Net.EgressTest do
     end
   end
 
+  describe "a v4 address inside a v6 one" do
+    # 127.0.0.1, 169.254.169.254 and 10.0.0.1 in each form.
+    @carried [{0x7F00, 0x0001}, {0xA9FE, 0xA9FE}, {0x0A00, 0x0001}]
+
+    test "is judged as the v4 address, in every form" do
+      for {ab, cd} <- @carried,
+          address <- [
+            {0, 0, 0, 0, 0, 0xFFFF, ab, cd},
+            {0, 0, 0, 0, 0xFFFF, 0, ab, cd},
+            {0x64, 0xFF9B, 0, 0, 0, 0, ab, cd},
+            {0x2002, ab, cd, 0, 0, 0, 0, 1}
+          ] do
+        assert Egress.check_address(address) == {:error, :host_not_allowed},
+               "allowed #{:inet.ntoa(address)}"
+      end
+
+      assert Egress.check("https://[64:ff9b::a9fe:a9fe]/") == {:error, :host_not_allowed}
+    end
+
+    test "passes when the v4 address is public" do
+      assert Egress.check_address({0x64, 0xFF9B, 0, 0, 0, 0, 0x0808, 0x0808}) == :ok
+      assert Egress.check_address({0x2002, 0x0808, 0x0808, 0, 0, 0, 0, 1}) == :ok
+    end
+
+    test "metadata over IPv6 is refused with the private setting on" do
+      Application.put_env(:termelix, :alerts_egress_allow_private, true)
+
+      assert Egress.check("https://[fd00:ec2::254]/") == {:error, :host_not_allowed}
+      assert Egress.check("https://[64:ff9b::a9fe:a9fe]/") == {:error, :host_not_allowed}
+      assert Egress.check("https://[64:ff9b:1::a9fe:a9fe]/") == {:error, :host_not_allowed}
+      # An ordinary unique local address is what the setting is for.
+      assert Egress.check("https://[fd00::1]/") == :ok
+    end
+  end
+
   describe "address rules, checked directly" do
     test "public addresses pass" do
       assert Egress.check_address({1, 1, 1, 1}) == :ok

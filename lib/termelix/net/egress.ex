@@ -27,8 +27,8 @@ defmodule Termelix.Net.Egress do
   ## What is denied
 
   Loopback, link-local (including `169.254.169.254`), RFC1918, carrier-grade NAT, multicast,
-  broadcast, unspecified and reserved ranges — v4 and v6, including v4-mapped v6 addresses,
-  which are otherwise a trivial way to smuggle `127.0.0.1` past a v4-only check.
+  broadcast, unspecified and reserved ranges — v4 and v6, including the v6 forms that carry a v4
+  address, which are otherwise a trivial way to smuggle `127.0.0.1` past a v4-only check.
 
   `alerts_egress_allow_private` lifts the private-range denial for an operator who genuinely
   wants to notify a box on their own LAN. It is a deliberate, admin-only choice and it does
@@ -143,9 +143,14 @@ defmodule Termelix.Net.Egress do
 
   # --- address classification -------------------------------------------------
 
-  # v4-mapped and v4-compatible v6 addresses are classified as the v4 address they carry.
-  # Without this `::ffff:127.0.0.1` walks straight through a v4-only loopback check.
+  # A v6 address that carries a v4 address is classified as the one it carries. Without this
+  # `::ffff:127.0.0.1` walks straight through a v4-only loopback check. The forms are v4-mapped,
+  # v4-translated (`::ffff:0:a.b.c.d`, RFC 2765), NAT64 (`64:ff9b::/96`, RFC 6052), 6to4
+  # (`2002::/16`, RFC 3056) and v4-compatible.
   defp normalize({0, 0, 0, 0, 0, 0xFFFF, ab, cd}), do: v4_from(ab, cd)
+  defp normalize({0, 0, 0, 0, 0xFFFF, 0, ab, cd}), do: v4_from(ab, cd)
+  defp normalize({0x64, 0xFF9B, 0, 0, 0, 0, ab, cd}), do: v4_from(ab, cd)
+  defp normalize({0x2002, ab, cd, _, _, _, _, _}), do: v4_from(ab, cd)
   defp normalize({0, 0, 0, 0, 0, 0, ab, cd}) when {ab, cd} != {0, 0}, do: v4_from(ab, cd)
   defp normalize(address), do: address
 
@@ -187,6 +192,12 @@ defmodule Termelix.Net.Egress do
       {198, 51, 100, _} -> true
       {203, 0, 113, _} -> true
       {0, 0, 0, 0, 0, 0, 0, 0} -> true
+      # The AWS metadata services over IPv6 (`fd00:ec2::254` and its neighbours). They look like
+      # unique local addresses, which the private setting lets through.
+      {0xFD00, 0x0EC2, _, _, _, _, _, _} -> true
+      # The local-use NAT64 prefix (`64:ff9b:1::/48`, RFC 8215). Where the v4 address sits in it
+      # is up to the network, so there is nothing to check it against.
+      {0x64, 0xFF9B, 1, _, _, _, _, _} -> true
       # fe80::/10 link-local, ff00::/8 multicast.
       {a, _, _, _, _, _, _, _} when Bitwise.band(a, 0xFFC0) == 0xFE80 -> true
       {a, _, _, _, _, _, _, _} when Bitwise.band(a, 0xFF00) == 0xFF00 -> true

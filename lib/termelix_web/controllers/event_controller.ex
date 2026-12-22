@@ -55,6 +55,8 @@ defmodule TermelixWeb.EventController do
   """
   use TermelixWeb, :controller
 
+  import TermelixWeb.ControllerHelpers, only: [auth_session_id: 1]
+
   require Logger
 
   alias Termelix.AgentInbox
@@ -280,6 +282,18 @@ defmodule TermelixWeb.EventController do
         case send_event(conn, "revoked", %{reason: reason}) do
           {:ok, conn} -> conn
           {:error, _reason} -> conn
+        end
+
+      # One sign-in ended. The stream it opened ends with it, the streams of the user's other
+      # sign-ins stay.
+      {:session_revoked, ^user_id, sid} ->
+        if sid == auth_session_id(conn) do
+          case send_event(conn, "revoked", %{reason: :session_revoked}) do
+            {:ok, conn} -> conn
+            {:error, _reason} -> conn
+          end
+        else
+          loop(conn, user_id, event_id, host_ids)
         end
 
       # The endpoint is draining. ThousandIsland's handler traps exits, so its supervisor's

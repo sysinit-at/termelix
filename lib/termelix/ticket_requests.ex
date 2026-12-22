@@ -16,10 +16,13 @@ defmodule Termelix.TicketRequests do
   ## Auto-approve
 
   A request auto-approves — inserted straight as `approved`, no admin, no notification — when the
-  requester already has standing authority over the host: they can manage its sharing
-  (`Rbac.can_manage_host_sharing/2`) OR they hold any active `host_access` grant
-  (`Rbac.has_active_host_access?/2`). Break-glass is for the engineer who does NOT already have
-  access; someone who does should not have to wait on an admin to get a scoped, expiring credential.
+  requester already has access to the host: as its owner, as an admin, or through any active
+  `host_access` grant (`Rbac.access_authority/2`). Break-glass is for the engineer who does NOT
+  already have access; someone who does should not have to wait on an admin to get a scoped,
+  expiring credential.
+
+  Nobody reviewed such a request, so it is worth what the access behind it is worth. Activation
+  asks again: without the access it is refused, and the ticket ends with a time-limited grant.
 
   ## One pending per target
 
@@ -67,7 +70,7 @@ defmodule Termelix.TicketRequests do
          {:ok, scopes} <- validate_scopes(attrs),
          {:ok, duration} <- fetch_duration(attrs),
          :ok <- under_pending_cap(requester.id) do
-      auto? = standing_access?(requester, host_id)
+      auto? = Rbac.access_authority(requester, host_id) != :none
       insert_request(requester, host_id, scopes, duration, attrs, auto?)
     end
   end
@@ -196,6 +199,7 @@ defmodule Termelix.TicketRequests do
              | :forbidden
              | :not_approved
              | :expired
+             | :access_ended
              | :host_not_found
              | Ecto.Changeset.t()}
   def activate(%User{} = requester, request_id) do
@@ -210,7 +214,7 @@ defmodule Termelix.TicketRequests do
         {:error, :not_approved}
 
       %TicketRequest{} = request ->
-        do_activate(request)
+        do_activate(requester, request)
     end
   end
 
@@ -222,7 +226,7 @@ defmodule Termelix.TicketRequests do
   # the mint, and (were it to fail) the rollback of both — runs inside one transaction, and this repo
   # opens `:immediate` transactions, so the re-check below serializes against a concurrent activator
   # rather than racing it.
-  defp do_activate(request) do
+  defp do_activate(requester, request) do
     now_iso = iso_now()
 
     Repo.transaction(fn ->
@@ -235,7 +239,7 @@ defmodule Termelix.TicketRequests do
         )
 
       if count == 1 do
-        mint_for_activation(request, now_iso)
+        mint_for_activation(request, now_iso, granted_duration(requester, request))
       else
         Repo.rollback(activation_conflict(request, now_iso))
       end
@@ -246,7 +250,19 @@ defmodule Termelix.TicketRequests do
     end
   end
 
-  defp mint_for_activation(request, activated_at) do
+  # An admin's approval stands on its own. An auto-approved request (nobody reviewed it) rests on
+  # the requester's own access, which can have ended since, and which ends when a grant does.
+  defp granted_duration(_requester, %{reviewedBy: reviewer} = request) when is_binary(reviewer),
+    do: request.grantedDurationSeconds
+
+  defp granted_duration(requester, request) do
+    case Rbac.access_authority(requester, request.hostId) do
+      :none -> Repo.rollback(:access_ended)
+      authority -> Rbac.cap_duration(authority, request.grantedDurationSeconds)
+    end
+  end
+
+  defp mint_for_activation(request, activated_at, granted_duration) do
     case Rbac.get_host(request.hostId) do
       nil ->
         Repo.rollback(:host_not_found)
@@ -254,7 +270,7 @@ defmodule Termelix.TicketRequests do
       %Host{} = host ->
         # Re-cap against live policy — `create_ticket/1` caps again too, but reading it here keeps
         # the intent explicit at the point the clock starts.
-        capped = min(request.grantedDurationSeconds, Settings.ticket_max_duration_seconds())
+        capped = min(granted_duration, Settings.ticket_max_duration_seconds())
 
         params = %{
           owner_id: host.userId,
@@ -362,11 +378,6 @@ defmodule Termelix.TicketRequests do
   end
 
   # --- internals --------------------------------------------------------------
-
-  defp standing_access?(requester, host_id) do
-    {can_manage?, _owner?} = Rbac.can_manage_host_sharing(requester, host_id)
-    can_manage? or Rbac.has_active_host_access?(requester, host_id)
-  end
 
   defp under_pending_cap(user_id) do
     pending =

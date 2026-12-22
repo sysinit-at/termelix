@@ -127,8 +127,7 @@ defmodule TermelixWeb.TotpController do
          {:ok, backup_codes} <-
            enable_within_budget(user, params["password"], params["totp_code"]) do
       user = Accounts.get_user(user.id)
-      # No session has the id "", so this revokes every older session row. Like `enable/2`,
-      # it leaves the connections of those sessions alone.
+      # No session has the id "", so this revokes every older session of the user.
       Sessions.revoke_all_for_user(user.id, "")
       issue_session(conn, user, params["rememberMe"] == true, %{backup_codes: backup_codes})
     else

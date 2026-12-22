@@ -215,6 +215,31 @@ defmodule Termelix.TicketRequestsTest do
       assert DateTime.diff(expires, DateTime.utc_now()) <= 65
     end
 
+    # Nobody reviewed an auto-approved request, so it cannot be worth more than the grant behind it.
+    test "an auto-approved request ends with the grant behind it", ctx do
+      share = %{
+        hostId: ctx.host.id,
+        grantedBy: ctx.owner.id,
+        permissionLevel: "connect",
+        targetType: :user,
+        targetUserId: ctx.granted.id
+      }
+
+      ends_at = DateTime.utc_now() |> DateTime.add(600, :second) |> DateTime.to_iso8601()
+      {access_id, _created?} = Rbac.upsert_host_access(Map.put(share, :expiresAt, ends_at))
+      {:ok, first} = file(ctx.granted, ctx.host)
+      {:ok, second} = file(ctx.granted, ctx.host)
+
+      assert {:ok, %{ticketId: ticket_id}, _secret} =
+               TicketRequests.activate(ctx.granted, first.id)
+
+      assert Repo.get(AccessTicket, ticket_id).expiresAt <= ends_at
+
+      Rbac.revoke_host_access(access_id, ctx.host.id)
+      assert TicketRequests.activate(ctx.granted, second.id) == {:error, :access_ended}
+      assert Repo.get(TicketRequest, second.id).state == "approved"
+    end
+
     test "concurrent activations of one approved request mint exactly one ticket", ctx do
       {:ok, request} = file(ctx.requester, ctx.host)
       {:ok, _} = TicketRequests.approve(ctx.admin, request.id, %{grantedUses: 1})

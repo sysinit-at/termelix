@@ -9,10 +9,11 @@ defmodule Termelix.Revocation do
   is a listening socket on this node that anyone who can reach it may use, with no further
   authentication of its own.
 
-  This module closes that gap. It is deliberately *not* called from every revoke: sparing one
-  session ("log out my other devices") leaves the user with access, and killing the terminal
-  they are typing into would be a bug, not security. The rule is that the data plane follows
-  the control plane — when the last auth session is gone, so are the connections.
+  This module closes that gap. The rule is that the data plane follows the control plane: when
+  the last auth session is gone, so is everything the account holds (`revoke_user/2`), and when
+  one auth session is gone, so are the connections that one opened (`revoke_session/2`). "Log
+  out my other devices" uses the second for each device it signs out, so the terminal the user
+  is typing into stays.
 
   Broadcast on `Phoenix.PubSub` as well as acted on directly, so a subsystem added later
   subscribes instead of being wired into every call site — and so an operator watching the
@@ -41,7 +42,10 @@ defmodule Termelix.Revocation do
   # `web_approvals/2` for why retrying is safe here and nowhere else in this module.
   @revoke_attempts 3
 
-  @doc "PubSub topic carrying `{:revoked, user_id, reason}`."
+  @doc """
+  PubSub topic carrying `{:revoked, user_id, reason}` for a whole account and
+  `{:session_revoked, user_id, auth_session_id}` for one auth session.
+  """
   @spec topic() :: String.t()
   def topic, do: @topic
 
@@ -183,8 +187,12 @@ defmodule Termelix.Revocation do
   that DO carry it (the WebSocket upgrade and the tunnel connect request both thread the
   authorizing session id into the Registry value — see
   `Termelix.Terminal.SessionManager.stop_auth_session/2` and `Termelix.Tunnels.stop_auth_session/2`),
-  so those are what this sweeps. Idempotent, and safe to call for a session that opened
-  nothing (or for `auth_session_id: nil`, which both stop functions refuse to mass-match).
+  so those are what this sweeps. The terminal WebSockets and event streams of the session end
+  themselves on the broadcast. Idempotent, and safe to call for a session that opened nothing
+  (or for `auth_session_id: nil`, which both stop functions refuse to mass-match).
+
+  Delete the `sessions` row first. A terminal WebSocket checks the row before it opens a
+  connection, so nothing new starts once this has run.
   """
   @spec revoke_session(String.t(), String.t() | nil) :: %{
           sessions: non_neg_integer(),
@@ -192,6 +200,14 @@ defmodule Termelix.Revocation do
           step_ups: non_neg_integer()
         }
   def revoke_session(user_id, auth_session_id) when is_binary(user_id) do
+    if is_binary(auth_session_id) do
+      Phoenix.PubSub.broadcast(
+        Termelix.PubSub,
+        @topic,
+        {:session_revoked, user_id, auth_session_id}
+      )
+    end
+
     stopped = %{
       sessions: SessionManager.stop_auth_session(user_id, auth_session_id),
       tunnels: Tunnels.stop_auth_session(user_id, auth_session_id),

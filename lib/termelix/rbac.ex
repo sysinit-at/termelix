@@ -213,37 +213,82 @@ defmodule Termelix.Rbac do
   """
   @spec can_manage_host_sharing(User.t(), integer()) :: {boolean(), boolean()}
   def can_manage_host_sharing(%User{} = user, host_id) do
+    case sharing_authority(user, host_id) do
+      :owner -> {true, true}
+      :none -> {false, false}
+      _admin_or_grant -> {true, false}
+    end
+  end
+
+  @typedoc "What a user's right on a host rests on."
+  @type authority :: :owner | :admin | {:grant, HostAccess.t()} | :none
+
+  @doc """
+  What `user`'s right to manage sharing on a host rests on. A `{:grant, access}` is borrowed: it
+  can have an end date, and nothing its holder hands on may outlast it (`cap_expiry/2`).
+  """
+  @spec sharing_authority(User.t(), integer()) :: authority()
+  def sharing_authority(%User{} = user, host_id) do
+    case access_authority(user, host_id) do
+      {:grant, %HostAccess{permissionLevel: level}} = authority ->
+        if level_rank(level) >= level_rank("manage"), do: authority, else: :none
+
+      authority ->
+        authority
+    end
+  end
+
+  @doc """
+  What `user`'s access to a host rests on, with a grant of any level (connect/view/edit/manage),
+  direct or through a role. `:none` is the user who has to file a break-glass request and wait.
+  """
+  @spec access_authority(User.t(), integer()) :: authority()
+  def access_authority(%User{} = user, host_id) do
     cond do
       host_owned_by?(host_id, user.id) ->
-        {true, true}
+        :owner
+
+      admin?(user) ->
+        :admin
 
       true ->
-        role_ids = list_user_role_ids(user.id)
-
-        case find_active_host_access(host_id, user.id, role_ids) do
-          %HostAccess{permissionLevel: level} ->
-            if level_rank(level) >= level_rank("manage"),
-              do: {true, false},
-              else: {admin?(user), false}
-
-          nil ->
-            {admin?(user), false}
+        case find_active_host_access(host_id, user.id, list_user_role_ids(user.id)) do
+          %HostAccess{} = access -> {:grant, access}
+          nil -> :none
         end
     end
   end
 
   @doc """
-  Whether `user` holds ANY active (non-expired) `host_access` grant on a host — at any level
-  (connect/view/edit/manage), directly or via a role. Distinct from `can_manage_host_sharing/2`,
-  which is true only for a `manage`-level grant, ownership, or admin: this answers the weaker
-  "does this user already have standing access?", the auto-approve condition for a break-glass
-  request.
+  The latest expiry `authority` may hand on for a `requested` one (ISO-8601, or nil for no
+  expiry). The owner and an admin hand on what they ask for, and so does a grant without an end
+  date. The strings have one format, so they compare as text, as in the active-grant filter.
   """
-  @spec has_active_host_access?(User.t(), integer()) :: boolean()
-  def has_active_host_access?(%User{} = user, host_id) do
-    role_ids = list_user_role_ids(user.id)
-    find_active_host_access(host_id, user.id, role_ids) != nil
+  @spec cap_expiry(authority(), String.t() | nil) :: String.t() | nil
+  def cap_expiry({:grant, %HostAccess{expiresAt: limit}}, requested) when is_binary(limit),
+    do: if(is_nil(requested) or requested > limit, do: limit, else: requested)
+
+  def cap_expiry(_authority, requested), do: requested
+
+  @doc "`cap_expiry/2` for a credential that starts now and lasts `seconds`."
+  @spec cap_duration(authority(), pos_integer()) :: pos_integer()
+  def cap_duration(authority, seconds) do
+    now = DateTime.utc_now()
+    requested = now |> DateTime.add(seconds, :second) |> DateTime.to_iso8601()
+
+    case cap_expiry(authority, requested) do
+      ^requested ->
+        seconds
+
+      limit ->
+        {:ok, ends_at, _offset} = DateTime.from_iso8601(limit)
+        max(DateTime.diff(ends_at, now, :second), 1)
+    end
   end
+
+  @doc "Whether share level `new` gives more than `old`."
+  @spec raises_level?(String.t(), String.t()) :: boolean()
+  def raises_level?(old, new), do: level_rank(new) > level_rank(old)
 
   @doc "The access list for a host (users + roles), newest first — shape of `RbacAccessListItem`."
   @spec list_host_access(integer()) :: [map()]

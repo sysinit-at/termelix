@@ -20,6 +20,9 @@ defmodule Termelix.Accounts do
   @default_session_timeout_hours 24
   @min_password_length 8
 
+  # The cost of every password hash, and of the check that stands in for one.
+  @bcrypt_log_rounds 10
+
   # --- policy toggles -------------------------------------------------------
 
   @doc "Whether self-registration is allowed (env ALLOW_REGISTRATION, else setting, else true)."
@@ -110,7 +113,7 @@ defmodule Termelix.Accounts do
 
   defp insert_user(username, password, admin?: admin?) do
     id = Id.generate()
-    hash = Bcrypt.hash_pwd_salt(password, log_rounds: 10)
+    hash = Bcrypt.hash_pwd_salt(password, log_rounds: @bcrypt_log_rounds)
 
     changeset =
       %User{
@@ -166,20 +169,29 @@ defmodule Termelix.Accounts do
   def authenticate(username, password) do
     case get_user_by_username(username) do
       nil ->
-        # Constant-time-ish: still run a hash to blunt user-enumeration timing.
-        Bcrypt.no_user_verify()
+        hash_without_user()
         {:error, :not_found}
 
       %User{} = user ->
         stored = stored_password_hash(user)
 
         cond do
-          blank?(stored) -> {:error, :external_auth}
-          Bcrypt.verify_pass(password, stored) -> {:ok, user}
-          true -> {:error, :invalid}
+          blank?(stored) ->
+            hash_without_user()
+            {:error, :external_auth}
+
+          Bcrypt.verify_pass(password, stored) ->
+            {:ok, user}
+
+          true ->
+            {:error, :invalid}
         end
     end
   end
+
+  # Costs what a real check costs, so the time of the answer does not tell whether the name
+  # exists. The library default is four times the work of our hashes, which told it as well.
+  defp hash_without_user, do: Bcrypt.no_user_verify(log_rounds: @bcrypt_log_rounds)
 
   # passwordHash may be plaintext (fresh) or a DEK-sealed envelope (migrated). Unseal safely.
   defp stored_password_hash(%User{id: id, passwordHash: hash}) do
@@ -245,7 +257,8 @@ defmodule Termelix.Accounts do
       Repo.insert!(%Session{
         id: session_id,
         userId: user_id,
-        jwtToken: token,
+        # The token itself is never stored: it is verified by its signature and this row's id.
+        jwtToken: "",
         deviceType: device_type,
         deviceInfo: device_info,
         createdAt: DateTime.to_iso8601(now),
@@ -343,6 +356,15 @@ defmodule Termelix.Accounts do
       nil -> {:error, :user_not_found}
     end
   end
+
+  @doc """
+  Whether an auth session still passes the checks every authenticated request gets: the row
+  exists and no login rule (expiry, maximum age, idle time) has ended it. For a held connection
+  such as the terminal WebSocket, which was authorized once and can outlive its session.
+  """
+  @spec session_live?(String.t()) :: boolean()
+  def session_live?(session_id),
+    do: match?({:ok, _}, check_session(%{"sessionId" => session_id}))
 
   defp reject_pending_totp(%{"pendingTOTP" => true}), do: {:error, :totp_required}
   defp reject_pending_totp(_), do: :ok

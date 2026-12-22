@@ -126,6 +126,33 @@ defmodule TermelixWeb.AuthFlowTest do
     end
   end
 
+  # A name that signs in through an identity provider only has no password hash. It used to get
+  # its own 403, and an unknown name took about four times as long as a wrong password.
+  test "a failed login does not tell whether the username exists", %{conn: conn} do
+    {:ok, _user, _} = Accounts.register_user("local", "correct horse battery staple")
+    {:ok, sso, _} = Accounts.register_user("sso", "correct horse battery staple")
+    sso |> Ecto.Changeset.change(passwordHash: "", isOidc: true) |> Termelix.Repo.update!()
+
+    answers =
+      for username <- ["nobody", "sso", "local"] do
+        answer = post(conn, "/users/login", %{username: username, password: "wrong-password"})
+        {answer.status, json_response(answer, 401)}
+      end
+
+    assert Enum.uniq(answers) == [{401, %{"error" => "Invalid username or password"}}]
+  end
+
+  test "a username without a password hash costs as much as a wrong password" do
+    {:ok, sso, _} = Accounts.register_user("sso", "correct horse battery staple")
+    sso |> Ecto.Changeset.change(passwordHash: "", isOidc: true) |> Termelix.Repo.update!()
+
+    # The cost of the stand-in hash is what the time of the answer depends on, so read the cost
+    # and not a clock.
+    for username <- ["nobody", "sso"] do
+      assert hash_costs(fn -> Accounts.authenticate(username, "wrong-password") end) == [10]
+    end
+  end
+
   test "login is rate limited per IP+username after 10 failures", %{conn: conn} do
     # Isolate the RateLimiter layer: the DB-backed `LoginProtection` layer (default on) would
     # otherwise block this IP at its own lower per-IP threshold before the 10th RateLimiter
@@ -206,6 +233,28 @@ defmodule TermelixWeb.AuthFlowTest do
 
     assert limited["error"] == "Too many registration attempts. Please try again later."
     assert is_integer(limited["remainingTime"]) and limited["remainingTime"] > 0
+  end
+
+  # The `log_rounds` of every salt that `fun` generates.
+  defp hash_costs(fun) do
+    task = Task.async(fn -> receive(do: (:go -> fun.())) end)
+    :erlang.trace(task.pid, true, [:call])
+    :erlang.trace_pattern({Bcrypt.Base, :gensalt_nif, 3}, true, [:local])
+    send(task.pid, :go)
+    Task.await(task)
+    ref = :erlang.trace_delivered(task.pid)
+    assert_receive {:trace_delivered, _pid, ^ref}
+    :erlang.trace_pattern({Bcrypt.Base, :gensalt_nif, 3}, false, [:local])
+    collect_costs([])
+  end
+
+  defp collect_costs(costs) do
+    receive do
+      {:trace, _pid, :call, {Bcrypt.Base, :gensalt_nif, [_random, rounds, _minor]}} ->
+        collect_costs([rounds | costs])
+    after
+      0 -> costs
+    end
   end
 
   defp authed(token),

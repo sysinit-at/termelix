@@ -312,7 +312,113 @@ defmodule TermelixWeb.RbacAuthzTest do
     end
   end
 
+  # Carol holds `manage` for two hours. Everything she hands on, to herself or to others, has to
+  # end with that grant, or the owner's end date means nothing.
+  describe "a time-limited manage grant" do
+    setup %{bob: bob, carol: carol, host: host} do
+      expires_at = DateTime.utc_now() |> DateTime.add(7200, :second) |> DateTime.to_iso8601()
+      {:ok, dave, _} = Accounts.register_user("dave", "one more long passphrase")
+
+      %{
+        dave: dave,
+        expires_at: expires_at,
+        own_id: grant(host, bob, {:user, carol.id}, "manage", expires_at)
+      }
+    end
+
+    test "its holder can neither extend nor re-share it to themselves", ctx do
+      own_path = "/rbac/host/#{ctx.host.id}/access/#{ctx.own_id}"
+
+      for body <- [%{durationHours: nil}, %{durationHours: 9000}, %{permissionLevel: "manage"}] do
+        assert %{"error" => "You may not change your own access to this host"} =
+                 authed(ctx.carol_token) |> patch(own_path, body) |> json_response(403)
+      end
+
+      assert %{"error" => "You may not change your own access to this host"} =
+               authed(ctx.carol_token)
+               |> post("/rbac/host/#{ctx.host.id}/share", share_body(ctx.carol))
+               |> json_response(403)
+
+      assert Rbac.find_host_access(ctx.own_id, ctx.host.id).expiresAt == ctx.expires_at
+    end
+
+    test "a share by its holder ends with it, and a shorter one keeps its length", ctx do
+      share = fn body ->
+        authed(ctx.carol_token)
+        |> post("/rbac/host/#{ctx.host.id}/share", Map.merge(share_body(ctx.dave), body))
+        |> json_response(200)
+      end
+
+      assert %{"expiresAt" => expires_at} = share.(%{})
+      assert expires_at == ctx.expires_at
+      assert %{"expiresAt" => ^expires_at} = share.(%{durationHours: 9000})
+
+      assert %{"expiresAt" => shorter, "results" => [%{"accessId" => id}]} =
+               share.(%{durationHours: 1})
+
+      assert shorter < expires_at
+
+      assert %{"expiresAt" => ^expires_at} =
+               authed(ctx.carol_token)
+               |> patch("/rbac/host/#{ctx.host.id}/access/#{id}", %{durationHours: nil})
+               |> json_response(200)
+    end
+
+    test "its holder may not raise a grant that outlasts it", ctx do
+      Rbac.assign_role_to_user(ctx.carol.id, ctx.role_id, ctx.alice.id)
+      role_grant = grant(ctx.host, ctx.bob, {:role, ctx.role_id}, "connect", nil)
+      # The newest grant decides, so keep Carol's own the newest one.
+      Rbac.revoke_host_access(ctx.own_id, ctx.host.id)
+      grant(ctx.host, ctx.bob, {:user, ctx.carol.id}, "manage", ctx.expires_at)
+      path = "/rbac/host/#{ctx.host.id}/access/#{role_grant}"
+
+      assert %{"error" => "You may not raise access that lasts longer than your own"} =
+               authed(ctx.carol_token)
+               |> patch(path, %{permissionLevel: "manage"})
+               |> json_response(403)
+
+      assert %{"success" => true} =
+               authed(ctx.bob_token)
+               |> patch(path, %{permissionLevel: "manage"})
+               |> json_response(200)
+    end
+
+    test "a ticket minted by its holder ends with it", ctx do
+      attrs = %{hostId: ctx.host.id, scopes: ["tmux:read"], durationSeconds: 86_400}
+
+      assert {:ok, ticket, _secret} = Termelix.AccessTickets.mint(ctx.carol, attrs)
+      assert ticket.expiresAt <= ctx.expires_at
+
+      assert {:ok, owners, _secret} = Termelix.AccessTickets.mint(ctx.bob, attrs)
+      assert owners.expiresAt > ctx.expires_at
+    end
+
+    test "the owner and an admin still share without an end date", ctx do
+      for token <- [ctx.bob_token, ctx.alice_token] do
+        assert %{"expiresAt" => nil} =
+                 authed(token)
+                 |> patch("/rbac/host/#{ctx.host.id}/access/#{ctx.own_id}", %{durationHours: nil})
+                 |> json_response(200)
+      end
+    end
+  end
+
   # --- helpers --------------------------------------------------------------
+
+  defp grant(host, granted_by, {type, target_id}, level, expires_at) do
+    {id, true} =
+      Rbac.upsert_host_access(%{
+        hostId: host.id,
+        grantedBy: granted_by.id,
+        permissionLevel: level,
+        expiresAt: expires_at,
+        targetType: type,
+        targetUserId: if(type == :user, do: target_id),
+        targetRoleId: if(type == :role, do: target_id)
+      })
+
+    id
+  end
 
   defp get_roles(token),
     do: authed(token) |> get("/rbac/roles") |> json_response(200) |> Map.fetch!("roles")

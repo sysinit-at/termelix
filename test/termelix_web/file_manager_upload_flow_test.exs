@@ -84,6 +84,33 @@ defmodule TermelixWeb.FileManagerUploadFlowTest do
     end
   end
 
+  # `writeFile` carries the text of the file in a JSON body. Plug 1.21 lowered the default JSON
+  # limit from 8 MB to 1 MB, which refused every save of a text file above that size.
+  describe "JSON body size" do
+    test "saving a text file above 1 MB reaches the controller, not a 413" do
+      {token, _user} = register_and_login("writer")
+
+      resp = write_file(token, String.duplicate("a line of text\n", 200_000))
+
+      # Host 999999999 does not exist, so the controller refuses it for that ordinary reason.
+      assert resp.status in [400, 404]
+    end
+
+    test "a JSON body over 8 MB is refused" do
+      {token, _user} = register_and_login("writer")
+
+      assert_error_sent 413, fn -> write_file(token, String.duplicate("a", 8_000_001)) end
+    end
+  end
+
+  defp write_file(token, content) do
+    body = Jason.encode!(%{sessionId: "999999999", path: "/tmp/big.txt", content: content})
+
+    authed(token)
+    |> put_req_header("content-type", "application/json")
+    |> post("/ssh/file_manager/ssh/writeFile", body)
+  end
+
   defp multipart_body(file_bytes) do
     IO.iodata_to_binary([
       "--",
