@@ -1,7 +1,6 @@
 defmodule Termelix.Tunnels.TunnelTest do
   @moduledoc """
-  End-to-end proof of the SSH **local port-forward** control plane over OTP's native
-  `:ssh.tcpip_tunnel_to_server/6`.
+  End-to-end proof of the SSH **local port-forward** control plane over `Termelix.SSH.Forward`.
 
   An in-VM `:ssh` daemon started with `tcpip_tunnel_in: true` (the option that lets a client
   request `ssh -L` forwards) plays the source host, and a plain in-VM TCP echo server plays the
@@ -22,6 +21,7 @@ defmodule Termelix.Tunnels.TunnelTest do
   use TermelixWeb.ConnCase, async: false
 
   alias Termelix.Accounts
+  alias Termelix.SSHGate
   alias Termelix.Tunnels
   alias Termelix.Tunnels.Tunnel
   alias TermelixWeb.TunnelController
@@ -86,7 +86,12 @@ defmodule Termelix.Tunnels.TunnelTest do
       File.rm_rf(dir)
     end)
 
-    %{port: port, echo_port: echo_port, blackhole_port: blackhole_port}
+    %{
+      port: port,
+      echo_port: echo_port,
+      blackhole_port: blackhole_port,
+      sysdir: String.to_charlist(dir)
+    }
   end
 
   setup %{port: port, blackhole_port: blackhole_port} do
@@ -174,6 +179,49 @@ defmodule Termelix.Tunnels.TunnelTest do
       :ok = :gen_tcp.send(client, payload)
       assert {:ok, echoed} = :gen_tcp.recv(client, byte_size(payload), 5_000)
       assert echoed == payload
+
+      :gen_tcp.close(client)
+      Tunnels.disconnect(uid, name)
+    end
+
+    # MySQL, SMTP and SSH speak first. OTP's own forward loses such a greeting when it arrives
+    # in the same read as the channel confirmation; the gate makes that case happen every time.
+    test "the greeting of a service that speaks first reaches the client", ctx do
+      %{user_id: uid, token: token, sysdir: sysdir} = ctx
+      gate = start_supervised!(SSHGate)
+
+      {:ok, daemon} =
+        :ssh.daemon(0,
+          system_dir: sysdir,
+          user_passwords: [{~c"tester", to_charlist(@host_pw)}],
+          auth_methods: ~c"password",
+          tcpip_tunnel_in: fn _host, _port -> SSHGate.hold(gate) == :ok end
+        )
+
+      on_exit(fn -> :ssh.stop_daemon(daemon) end)
+
+      {:ok, service} = :gen_tcp.listen(0, [:binary, {:active, false}, {:ip, {127, 0, 0, 1}}])
+      {:ok, service_port} = :inet.port(service)
+
+      spawn_link(fn ->
+        {:ok, sock} = :gen_tcp.accept(service)
+        :ok = SSHGate.release_with_next(gate)
+        :ok = :gen_tcp.send(sock, "220 ready\r\n")
+        :gen_tcp.recv(sock, 0)
+      end)
+
+      host_id = create_host(token, SSHGate.serve(gate, daemon_port(daemon)), @host_pw)
+      params = tunnel_params(host_id, 0, service_port)
+      name = params["name"]
+
+      assert {:ok, ^name} = Tunnels.connect(uid, params)
+      assert_receive {:tunnel_status, ^name, :connected}, 15_000
+      listen_port = Tunnel.listen_port(Tunnels.lookup(name, uid))
+
+      {:ok, client} =
+        :gen_tcp.connect(~c"127.0.0.1", listen_port, [:binary, {:active, false}], 5_000)
+
+      assert {:ok, "220 ready\r\n"} = :gen_tcp.recv(client, 0, 5_000)
 
       :gen_tcp.close(client)
       Tunnels.disconnect(uid, name)

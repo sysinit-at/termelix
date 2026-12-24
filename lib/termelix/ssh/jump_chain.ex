@@ -9,17 +9,17 @@ defmodule Termelix.SSH.JumpChain do
   ## How each hop is bridged
 
   Node used `ssh2`'s `currentClient.forwardOut(...)` to open a `direct-tcpip` channel to the next
-  hop and fed the resulting stream to the next client as `connectConfig.sock`. OTP 29 / ssh 6.0.2
-  exposes **no** client-side `direct-tcpip` channel primitive on `:ssh_connection` (it has session,
-  exec, shell and subsystem channels only). The supported forward primitive is
-  `:ssh.tcpip_tunnel_to_server/6` — the same one `Termelix.Tunnels.Tunnel` uses. It opens the
-  `direct-tcpip` channel internally and binds a **local** listener that forwards each accepted TCP
-  connection through the current SSH connection to `next_host:next_port`. So to add a hop we:
+  hop and fed the resulting stream to the next client as `connectConfig.sock`. OTP `:ssh` cannot
+  run a client over a channel, so each hop gets a local listener (`Termelix.SSH.Forward`). To add
+  a hop we:
 
     1. ask the current connection to forward `127.0.0.1:0 -> next_host:next_port`
-       (`tcpip_tunnel_to_server` returns the OS-picked local port);
+       (`Forward.to_server/5` returns the OS-picked local port);
     2. `:ssh.connect/3` the next hop at `127.0.0.1:<local_port>` — its SSH negotiation now travels
        through the previous hop's `direct-tcpip` channel to the real next-hop `sshd`.
+
+  Do not use `:ssh.tcpip_tunnel_to_server/6` for this. It can lose the version line of the next
+  hop, and the connect then fails with `"Connection closed"` — see `Termelix.SSH.Forward`.
 
   This requires each intermediate hop's daemon to permit local forwarding (`AllowTcpForwarding
   yes`, the OpenSSH default; the in-VM test daemon sets `tcpip_tunnel_in: true`). The first hop is
@@ -52,16 +52,11 @@ defmodule Termelix.SSH.JumpChain do
   unwired; they can opt into it later.
   """
 
-  require Logger
-
   alias Termelix.SSH.ConnectOpts
+  alias Termelix.SSH.Forward
   alias Termelix.SSH.Socks5
 
   @connect_timeout 15_000
-  @forward_timeout 15_000
-
-  # How many times a tunnelled hop may re-establish its forward — see `connect_via/3`.
-  @forward_attempts 3
   @bind_host ~c"127.0.0.1"
 
   @type conn_opts :: %{
@@ -184,42 +179,12 @@ defmodule Termelix.SSH.JumpChain do
 
   # Bridge to `next` through `prev`: open a local `direct-tcpip` forward on the previous hop, then
   # SSH-connect the next hop at the forward's local endpoint.
-  defp connect_via(prev_conn, next, attempts_left \\ @forward_attempts) do
-    case :ssh.tcpip_tunnel_to_server(
-           prev_conn,
-           @bind_host,
-           0,
-           String.to_charlist(next.host),
-           next.port,
-           @forward_timeout
-         ) do
+  defp connect_via(prev_conn, next) do
+    case Forward.to_server(prev_conn, to_string(@bind_host), 0, next.host, next.port) do
       {:ok, listen_port} ->
         case :ssh.connect(@bind_host, listen_port, ssh_opts(next), @connect_timeout) do
-          {:ok, conn} ->
-            {:ok, conn}
-
-          # A forward that reports itself up but never carries the connection. OTP's
-          # `tcpip_tunnel_to_server/6` returns as soon as the local listener exists; the
-          # `direct-tcpip` channel to the server is only opened when something connects to it,
-          # and if THAT loses a race the client's TCP connect still succeeds — it is the
-          # backlog — and then nothing ever answers. The symptom is not an error but silence:
-          # `:ssh.connect/4` waits for a version banner until its own timeout, so the failure
-          # takes exactly as long as the budget you give it, whatever that budget is.
-          #
-          # Retrying establishes a NEW forward, which is the only thing that can help: the old
-          # listener is wedged, and no amount of waiting on it changes that. Bounded, and only
-          # for `:timeout` — a refused connection or a rejected credential is an answer, and
-          # answers are not retried.
-          {:error, :timeout} when attempts_left > 1 ->
-            Logger.warning(
-              "jump forward to #{next.host}:#{next.port} did not carry the connection; " <>
-                "re-establishing (#{attempts_left - 1} attempt(s) left)"
-            )
-
-            connect_via(prev_conn, next, attempts_left - 1)
-
-          {:error, reason} ->
-            {:error, {:connect_failed, reason}}
+          {:ok, conn} -> {:ok, conn}
+          {:error, reason} -> {:error, {:connect_failed, reason}}
         end
 
       {:error, reason} ->

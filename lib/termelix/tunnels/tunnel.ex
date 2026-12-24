@@ -5,12 +5,12 @@ defmodule Termelix.Tunnels.Tunnel do
   `Termelix.Terminal.Session`: a per-resource GenServer, registered in `Termelix.Tunnels.Registry`
   and supervised by `Termelix.Tunnels.TunnelSupervisor`.
 
-  The process owns the source `:ssh` connection and asks OTP's native tunneling API,
-  `:ssh.tcpip_tunnel_to_server/6`, to listen on `bind_host:source_port` locally and forward
-  every accepted connection through the SSH connection to `connect_to_host:connect_to_port`
-  (resolved from the server's network). This mirrors the Node `establishDirectTunnel` "local"
-  branch, but the listener + per-socket `direct-tcpip` plumbing lives inside OTP `:ssh` instead
-  of a hand-rolled `net.createServer` + `forwardOut` loop.
+  The process owns the source `:ssh` connection. `Termelix.SSH.Forward` listens on
+  `bind_host:source_port` locally and forwards every accepted connection through the SSH
+  connection to `connect_to_host:connect_to_port` (resolved from the server's network). This
+  mirrors the Node `establishDirectTunnel` "local" branch. OTP's own
+  `:ssh.tcpip_tunnel_to_server/6` is not used, because it can lose the greeting of a service that
+  speaks first (see `Termelix.SSH.Forward`).
 
   Lifecycle / status (`connecting` → `connected`, or `waiting` → retry, or `failed`) is tracked
   in the Registry value so the control plane can read it without a round-trip, and every change
@@ -46,11 +46,11 @@ defmodule Termelix.Tunnels.Tunnel do
   require Logger
 
   alias Termelix.SSH.ConnectOpts
+  alias Termelix.SSH.Forward
 
   @registry Termelix.Tunnels.Registry
 
   @connect_timeout 15_000
-  @tunnel_timeout 15_000
   @max_backoff 30_000
   # How long the connect task waits for the owner to accept the connection handoff before
   # closing the conn and giving up. The owner acks in microseconds on the happy path; this is
@@ -171,9 +171,9 @@ defmodule Termelix.Tunnels.Tunnel do
   end
 
   def handle_info(:connect, state) do
-    # The connect blocks for up to @connect_timeout (+ @tunnel_timeout for the forward
-    # setup); run it out-of-process so status/stop calls are served immediately. The task
-    # reports its established connection back to us (see `do_connect/2`).
+    # The connect blocks for up to @connect_timeout; run it out-of-process so status/stop calls
+    # are served immediately. The task reports its established connection back to us (see
+    # `do_connect/2`).
     parent = self()
 
     task =
@@ -330,13 +330,12 @@ defmodule Termelix.Tunnels.Tunnel do
   # `ssh -L`: listen on bind_host:source_port, forward each connection through the server to
   # connect_to_host:connect_to_port. Returns the actually-bound local port.
   defp open_forward(conn, state) do
-    :ssh.tcpip_tunnel_to_server(
+    Forward.to_server(
       conn,
-      String.to_charlist(state.bind_host),
+      state.bind_host,
       state.source_port,
-      String.to_charlist(state.connect_to_host),
-      state.connect_to_port,
-      @tunnel_timeout
+      state.connect_to_host,
+      state.connect_to_port
     )
   end
 

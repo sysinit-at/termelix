@@ -1296,6 +1296,7 @@ defmodule Termelix.SSH.SftpTest do
           user: ~c"tester",
           password: ~c"secret",
           silently_accept_hosts: true,
+          save_accepted_host: false,
           user_interaction: false,
           quiet_mode: true
         ],

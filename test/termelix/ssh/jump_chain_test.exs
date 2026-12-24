@@ -1,7 +1,7 @@
 defmodule Termelix.SSH.JumpChainTest do
   @moduledoc """
-  End-to-end proof of jump-host chaining over OTP's native forward primitive
-  (`:ssh.tcpip_tunnel_to_server/6`). Two in-VM `:ssh` daemons stand in for the topology:
+  End-to-end proof of jump-host chaining over `Termelix.SSH.Forward`. Two in-VM `:ssh` daemons
+  stand in for the topology:
 
     * **jump** — a daemon started with `tcpip_tunnel_in: true`, so a client may request the local
       (`-L`) forward `JumpChain` uses to bridge to the next hop;
@@ -16,6 +16,7 @@ defmodule Termelix.SSH.JumpChainTest do
   use ExUnit.Case, async: false
 
   alias Termelix.SSH.JumpChain
+  alias Termelix.SSHGate
 
   setup_all do
     {:ok, _} = Application.ensure_all_started(:ssh)
@@ -44,7 +45,7 @@ defmodule Termelix.SSH.JumpChainTest do
   # handle *and its forward listener* (Node parity — see the module's "Lifetime" section), so a
   # test using it cannot close what it leaked. Those leaks are owned by the test process and are
   # torn down asynchronously when it exits, which raced the next test's
-  # `tcpip_tunnel_to_server/6` against the same shared daemon: `connect_chain` then failed with
+  # forward against the same shared daemon: `connect_chain` then failed with
   # `{:connect_failed, :timeout}` in roughly half of full-suite runs while passing 5/5 alone.
   # Fresh daemons per test remove the shared mutable state instead of papering over it with a
   # longer timeout, which would have masked real connect regressions.
@@ -99,6 +100,41 @@ defmodule Termelix.SSH.JumpChainTest do
     assert {:ok, conn} = JumpChain.connect(final, [jump], nil)
     assert run_command(conn, "via-jump") =~ "final-ran: via-jump"
     :ssh.close(conn)
+  end
+
+  # The version line of the final host may reach us in the same read as the jump host's channel
+  # confirmation. OTP's own forward loses it then, see "A connection through a jump host failed
+  # with Connection closed" in docs/BUG_REFERENCE.md. The gate makes that case happen every time.
+  test "the final host's version line may arrive together with the channel confirmation", ctx do
+    %{sysdir: sysdir, jump_opts: jump, final_opts: final, final_port: final_port} = ctx
+    gate = start_supervised!(SSHGate)
+
+    {:ok, gated_daemon} =
+      :ssh.daemon(0,
+        system_dir: sysdir,
+        user_passwords: [{~c"jumper", ~c"jumppass"}],
+        auth_methods: ~c"password",
+        tcpip_tunnel_in: fn _host, _port -> SSHGate.hold(gate) == :ok end
+      )
+
+    on_exit(fn -> :ssh.stop_daemon(gated_daemon) end)
+
+    # In front of the final host: nothing is sent before the confirmation is in the gate.
+    {:ok, door} = :gen_tcp.listen(0, [:binary, {:active, false}, {:ip, {127, 0, 0, 1}}])
+    {:ok, door_port} = :inet.port(door)
+
+    spawn_link(fn ->
+      {:ok, down} = :gen_tcp.accept(door)
+      :ok = SSHGate.release_with_next(gate)
+      {:ok, up} = :gen_tcp.connect({127, 0, 0, 1}, final_port, [:binary, {:active, false}])
+      splice(down, up)
+    end)
+
+    gated_jump = %{jump | port: SSHGate.serve(gate, daemon_port(gated_daemon))}
+
+    assert {:ok, refs} = JumpChain.connect_chain(%{final | port: door_port}, [gated_jump], nil)
+    assert run_command(List.last(refs), "together") =~ "final-ran: together"
+    assert :ok = JumpChain.close_chain(refs)
   end
 
   test "connect_chain returns every hop reference for teardown", ctx do
