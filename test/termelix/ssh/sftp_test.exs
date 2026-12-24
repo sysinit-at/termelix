@@ -196,15 +196,44 @@ defmodule Termelix.SSH.SftpTest do
                Sftp.read_file(id, user.id, path)
     end
 
-    test "literal text that happens to be canonical base64 is sniffed and decoded by default",
-         ctx do
+    # A 32-character hex token is valid base64. The write used to guess, decode it and leave 24
+    # bytes of rubbish in the file, and answered with a success.
+    test "text that is valid base64 is written as text, with and without an encoding", ctx do
       %{host_id: id, user: user, work: work} = ctx
-      path = Path.join(work, "sniffed.txt")
-      # "hello" — canonical (no discarded padding bits), so the sniff heuristic decodes it.
-      canonical_b64 = "aGVsbG8="
+      path = Path.join(work, "token.txt")
 
-      assert {:ok, _} = Sftp.write_file(id, user.id, path, canonical_b64)
-      assert File.read!(path) == "hello"
+      for text <- ["d41d8cd98f00b204e9800998ecf8427e", "aGVsbG8="], encoding <- ["utf8", nil] do
+        # Into a new file, and over a text file.
+        File.rm(path)
+        assert {:ok, _} = Sftp.write_file(id, user.id, path, text, encoding)
+        assert File.read!(path) == text
+
+        assert {:ok, _} = Sftp.write_file(id, user.id, path, text, encoding)
+        assert File.read!(path) == text
+      end
+    end
+
+    # The mobile app up to 0.5.3 shows a binary file as base64 text and saves that text without
+    # an encoding. Saving it unchanged must not turn the file into its base64 text.
+    test "a binary file saved back without an encoding keeps its bytes", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+
+      for bytes <- [<<0, 1, 2, 3, "hi", 0>>, <<"gr", 0xFC, "n">>] do
+        path = Path.join(work, "roundtrip.bin")
+        File.write!(path, bytes)
+
+        assert {:ok, %{content: content, encoding: "base64"}} = Sftp.read_file(id, user.id, path)
+        assert {:ok, _} = Sftp.write_file(id, user.id, path, content)
+        assert File.read!(path) == bytes
+      end
+    end
+
+    test "an explicit base64 encoding is decoded into a new file", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      path = Path.join(work, "explicit.bin")
+
+      assert {:ok, _} = Sftp.write_file(id, user.id, path, Base.encode64(<<0, 255>>), "base64")
+      assert File.read!(path) == <<0, 255>>
     end
 
     test "an explicit utf8 encoding writes canonical-base64-looking text literally", ctx do
@@ -214,7 +243,7 @@ defmodule Termelix.SSH.SftpTest do
 
       assert {:ok, _} = Sftp.write_file(id, user.id, path, canonical_b64, "utf8")
 
-      # The sniff heuristic did NOT fire — the bytes on disk are the literal text.
+      # The bytes on disk are the literal text.
       assert File.read!(path) == canonical_b64
 
       assert {:ok, %{content: ^canonical_b64, encoding: "utf8"}} =
@@ -225,6 +254,18 @@ defmodule Termelix.SSH.SftpTest do
       %{host_id: id, user: user, work: work} = ctx
       path = Path.join(work, "blob.bin")
       bytes = <<0, 1, 2, 3, "hi", 0>>
+      File.write!(path, bytes)
+
+      assert {:ok, %{content: encoded, encoding: "base64"}} = Sftp.read_file(id, user.id, path)
+      assert Base.decode64!(encoded) == bytes
+    end
+
+    # Latin-1 has no NUL byte and few control bytes, so it counted as text. The bytes are not a
+    # JSON string, and the request ended in a 500.
+    test "reads text that is not UTF-8 as base64", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      path = Path.join(work, "latin1.txt")
+      bytes = <<"gr", 0xFC, "n">>
       File.write!(path, bytes)
 
       assert {:ok, %{content: encoded, encoding: "base64"}} = Sftp.read_file(id, user.id, path)
@@ -427,7 +468,22 @@ defmodule Termelix.SSH.SftpTest do
       assert read["encoding"] == "utf8"
     end
 
-    test "writeFile forwards an explicit encoding, overriding the base64 sniff", ctx do
+    test "readFile answers a Latin-1 file with 200 and base64", ctx do
+      %{user: user, sid: sid, work: work} = ctx
+      path = Path.join(work, "ctrl_latin1.txt")
+      File.write!(path, <<"gr", 0xFC, "n">>)
+
+      read =
+        user
+        |> user_conn()
+        |> FileManagerController.read_file(%{"sessionId" => sid, "path" => path})
+        |> json_response(200)
+
+      assert read["encoding"] == "base64"
+      assert Base.decode64!(read["content"]) == <<"gr", 0xFC, "n">>
+    end
+
+    test "writeFile forwards an explicit encoding", ctx do
       %{user: user, sid: sid, work: work} = ctx
       path = Path.join(work, "ctrl_literal.txt")
       canonical_b64 = "aGVsbG8="
@@ -607,12 +663,42 @@ defmodule Termelix.SSH.SftpTest do
                Sftp.create_folder(id, user.id, work, "newdir")
     end
 
-    test "create_folder creates intermediate directories", ctx do
+    # The web client's folder upload relies on this: it sends the parent as the path and one
+    # folder name.
+    test "create_folder creates the missing directories of the path", ctx do
       %{host_id: id, user: user, work: work} = ctx
       full = Path.join(work, "a/b/c")
 
-      assert {:ok, %{path: ^full}} = Sftp.create_folder(id, user.id, work, "a/b/c")
+      assert {:ok, %{path: ^full}} =
+               Sftp.create_folder(id, user.id, Path.join(work, "a/b"), "c")
+
       assert File.dir?(full)
+    end
+
+    test "a name that is a path is refused, and nothing on the host changes", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+      dir = Path.join(work, "inner")
+      File.mkdir_p!(dir)
+      old = Path.join(dir, "stay.txt")
+      File.write!(old, "x")
+
+      for name <- ["", ".", "..", "../moved.txt", "sub/new", "/tmp/new", "nul" <> <<0>>] do
+        assert {:error, :invalid_name} = Sftp.rename_item(id, user.id, old, name)
+        assert {:error, :invalid_name} = Sftp.create_file(id, user.id, dir, name)
+        assert {:error, :invalid_name} = Sftp.create_folder(id, user.id, dir, name)
+      end
+
+      assert File.ls!(work) == ["inner"]
+      assert File.ls!(dir) == ["stay.txt"]
+    end
+
+    test "dots inside a name are fine", ctx do
+      %{host_id: id, user: user, work: work} = ctx
+
+      for name <- ["..data", "...", "a..b", ".env"] do
+        assert {:ok, _} = Sftp.create_file(id, user.id, work, name)
+        assert File.exists?(Path.join(work, name))
+      end
     end
 
     test "delete_item removes a file", ctx do
@@ -813,6 +899,27 @@ defmodule Termelix.SSH.SftpTest do
       assert resp["oldPath"] == old
       assert resp["newPath"] == Path.join(work, "r2.txt")
       assert File.exists?(Path.join(work, "r2.txt"))
+    end
+
+    test "a name with a slash is a 400 on all three routes", ctx do
+      %{user: user, sid: sid, work: work} = ctx
+      old = Path.join(work, "here.txt")
+      File.write!(old, "y")
+
+      calls = [
+        {&FileManagerController.rename_item/2, %{"oldPath" => old, "newName" => "../gone.txt"}},
+        {&FileManagerController.create_file/2, %{"path" => work, "fileName" => "a/b.txt"}},
+        {&FileManagerController.create_folder/2, %{"path" => work, "folderName" => "a/b"}}
+      ]
+
+      for {action, params} <- calls do
+        resp =
+          user |> user_conn() |> action.(Map.put(params, "sessionId", sid)) |> json_response(400)
+
+        assert resp["error"] =~ "Invalid name"
+      end
+
+      assert File.ls!(work) == ["here.txt"]
     end
 
     test "upload_file_stream action writes a multipart upload", ctx do

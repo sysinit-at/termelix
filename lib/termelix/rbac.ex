@@ -123,13 +123,23 @@ defmodule Termelix.Rbac do
     end
   end
 
-  @doc "Delete a role and cascade its user_roles / host_access rows (as Node's deleteRole does)."
+  @doc """
+  Delete a role and cascade its user_roles / host_access rows (as Node's deleteRole does), and
+  deactivate the tickets that rested on it.
+  """
   @spec delete_role(integer()) :: :ok
   def delete_role(role_id) do
+    host_ids = role_host_ids(role_id)
     Repo.delete_all(from ur in UserRole, where: ur.roleId == ^role_id)
     Repo.delete_all(from ha in HostAccess, where: ha.roleId == ^role_id)
     Repo.delete_all(from r in Role, where: r.id == ^role_id)
-    :ok
+    Enum.each(host_ids, &Termelix.AccessTickets.deactivate_unbacked/1)
+  end
+
+  defp role_host_ids(role_id) do
+    Repo.all(
+      from ha in HostAccess, where: ha.roleId == ^role_id, distinct: true, select: ha.hostId
+    )
   end
 
   # --- user roles -----------------------------------------------------------
@@ -164,10 +174,11 @@ defmodule Termelix.Rbac do
     end
   end
 
+  @doc "Take a role from a user, and deactivate the tickets that rested on it."
   @spec remove_role_from_user(String.t(), integer()) :: :ok
   def remove_role_from_user(user_id, role_id) do
     Repo.delete_all(from ur in UserRole, where: ur.userId == ^user_id and ur.roleId == ^role_id)
-    :ok
+    Enum.each(role_host_ids(role_id), &Termelix.AccessTickets.deactivate_unbacked/1)
   end
 
   @doc "A user's roles joined to role details (shape of Node's `listUserRoles`)."
@@ -389,9 +400,11 @@ defmodule Termelix.Rbac do
     :ok
   end
 
+  @doc "Remove a grant, and deactivate the tickets that rested on it."
   @spec revoke_host_access(integer(), integer()) :: :ok
   def revoke_host_access(access_id, host_id) do
     Repo.delete_all(from ha in HostAccess, where: ha.id == ^access_id and ha.hostId == ^host_id)
+    Termelix.AccessTickets.deactivate_unbacked(host_id)
     :ok
   end
 

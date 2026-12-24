@@ -288,10 +288,13 @@ defmodule Termelix.Tmux do
   def create_session(host, name),
     do: run_action(host, "new-session -d -s #{shell_escape(name)}")
 
-  @doc "Create a window in an existing session (`=` forces exact-name target matching)."
+  @doc """
+  Create a window in an existing session. `=` forces exact-name target matching, and the colon
+  names a session: without it tmux looks for a window of that name first.
+  """
   @spec create_window(map(), String.t()) :: :ok | {:error, term()}
   def create_window(host, session_name),
-    do: run_action(host, "new-window -t #{shell_escape("=" <> session_name)}")
+    do: run_action(host, "new-window -t #{shell_escape("=" <> session_name <> ":")}")
 
   @doc "Rename a session. The caller reconciles saved tags via `rename_session_tags/3`."
   @spec rename_session(map(), String.t(), String.t()) :: :ok | {:error, term()}

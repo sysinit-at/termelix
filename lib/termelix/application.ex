@@ -18,8 +18,15 @@ defmodule Termelix.Application do
     # those are stripped by a `:logger` filter instead. Registering our own handler also
     # keeps Sentry 14 from attaching its auto handler, which would bypass that filter
     # (it attaches only when `config :sentry, logs:` is set; we leave it unset).
+    #
+    # `:capture_excluded_domains` is set because the default changed: Sentry 14.3.0 stopped
+    # excluding `:bandit`. A crash in a request is already reported by `Sentry.PlugCapture` in
+    # `TermelixWeb.Endpoint`, so Bandit's log of the same crash would be a second event.
     :logger.add_handler(:sentry_handler, Sentry.LoggerHandler, %{
-      config: %{capture_metadata: [:file, :line]},
+      config: %{
+        capture_metadata: [:file, :line],
+        capture_excluded_domains: [:cowboy, :bandit]
+      },
       filters: [scrub_crash_report: {&__MODULE__.scrub_crash_report/2, []}]
     })
 

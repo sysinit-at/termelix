@@ -29,6 +29,7 @@ defmodule Termelix.UserDataExport do
   """
   import Ecto.Query, only: [from: 2]
 
+  alias Termelix.HostBlob
   alias Termelix.Repo
   alias Termelix.Crypto.{DataCrypto, UserKeyManager}
 
@@ -197,7 +198,6 @@ defmodule Termelix.UserDataExport do
   # the next plain column to acquire a secret would arrive in exports with nobody having decided
   # that it should.
   @blob_fields ~w(terminalConfig statsConfig socks5ProxyChain)a
-  @blob_secret_keys ~w(sudoPassword password keyPassword)
 
   defp to_map(struct) do
     struct
@@ -217,21 +217,12 @@ defmodule Termelix.UserDataExport do
 
   defp scrub_encoded(blob) do
     case Jason.decode(blob) do
-      {:ok, decoded} -> decoded |> drop_secret_keys() |> Jason.encode!()
+      {:ok, decoded} -> decoded |> HostBlob.drop_secrets() |> Jason.encode!()
       # Unparseable, so it cannot be edited safely — and cannot be read as configuration either.
       # Dropped rather than passed through: this is precisely the shape that leaked.
       _ -> nil
     end
   end
-
-  defp drop_secret_keys(value) when is_map(value) do
-    value
-    |> Enum.reject(fn {key, _} -> key in @blob_secret_keys end)
-    |> Map.new(fn {key, nested} -> {key, drop_secret_keys(nested)} end)
-  end
-
-  defp drop_secret_keys(value) when is_list(value), do: Enum.map(value, &drop_secret_keys/1)
-  defp drop_secret_keys(value), do: value
 
   # Millisecond-precision ISO-8601, matching JS `new Date().toISOString()`.
   defp iso_now, do: DateTime.utc_now() |> DateTime.truncate(:millisecond) |> DateTime.to_iso8601()

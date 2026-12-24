@@ -10,6 +10,7 @@ defmodule Termelix.Tmux.OrchestratorTest do
   use Termelix.DataCase, async: false
 
   alias Termelix.{Accounts, ApiKeys, Hosts}
+  alias Termelix.Tmux
   alias Termelix.Tmux.{Orchestrator, Watcher}
 
   setup do
@@ -116,6 +117,34 @@ defmodule Termelix.Tmux.OrchestratorTest do
 
       assert {:ok, _} = Orchestrator.dispatch(ctx.host, "%0", "ls")
       assert {:ok, _} = Orchestrator.dispatch(ctx.host, "%1234", "ls")
+    end
+  end
+
+  describe "a session and a window of the same name" do
+    test "both commands address the session", ctx do
+      assert {:ok, _} = Orchestrator.ensure_session(ctx.host, "claude")
+      assert last_command(ctx.sink) =~ "list-panes -t '=claude:' -F"
+
+      assert :ok = Tmux.create_window(ctx.host, "claude")
+      assert last_command(ctx.sink) =~ "new-window -t '=claude:'"
+    end
+
+    @tag :tmux
+    test "a real tmux gives the pane of the session, not of the window", ctx do
+      {host, tmux} = real_tmux_host(ctx.user)
+
+      tmux.(["new-session", "-d", "-s", "claude"])
+      # The foreign session comes last on purpose: tmux looks for the window in the session that
+      # was used last, so with the other order the wrong target finds the right pane.
+      tmux.(["new-session", "-d", "-s", "work", "-n", "claude"])
+
+      [own] = String.split(tmux.(["list-panes", "-t", "=claude:", "-F", "\#{pane_id}"]))
+
+      assert {:ok, %{pane: ^own, created: false}} = Orchestrator.ensure_session(host, "claude")
+
+      assert :ok = Tmux.create_window(host, "claude")
+      windows = tmux.(["list-windows", "-a", "-F", "\#{session_name}"])
+      assert Enum.frequencies(String.split(windows)) == %{"claude" => 2, "work" => 1}
     end
   end
 
@@ -505,6 +534,68 @@ defmodule Termelix.Tmux.OrchestratorTest do
   # test can assert on the tmux invocation the verb actually built. Asserting on the RESULT
   # alone would pass for a `send-keys` that silently sent key names instead of text.
   defp recording_tmux_host do
+    sink = start_supervised!({Agent, fn -> [] end}, id: {:sink, unique()})
+
+    {port, daemon} =
+      ssh_host(fn command ->
+        cmd = to_string(command)
+        Agent.update(sink, &[cmd | &1])
+
+        cond do
+          String.contains?(cmd, "TERMELIX-TMUX:version") -> {:ok, overview_fixture()}
+          String.contains?(cmd, "capture-pane -p -J -t") -> {:ok, "Do you want to proceed? [y/N]"}
+          true -> {:ok, ""}
+        end
+      end)
+
+    {port, daemon, sink}
+  end
+
+  # A host that runs what it is sent, with a tmux server of its own: `TMUX_TMPDIR` moves the
+  # socket and `HOME` keeps the developer's tmux.conf out. Returns the host and a function that
+  # runs tmux on that server.
+  defp real_tmux_host(user) do
+    unless System.find_executable("tmux"), do: raise("tmux not available")
+
+    # Not `System.tmp_dir!/0`: a socket path has room for about 100 characters.
+    dir = "/tmp/termelix_tmux_#{unique()}"
+    File.mkdir_p!(dir)
+    opts = [env: [{"TMUX_TMPDIR", dir}, {"HOME", dir}, {"TMUX", nil}], stderr_to_stdout: true]
+
+    on_exit(fn ->
+      System.cmd("tmux", ["kill-server"], opts)
+      File.rm_rf(dir)
+    end)
+
+    {port, daemon} =
+      ssh_host(fn command ->
+        case System.cmd("/bin/sh", ["-c", to_string(command)], opts) do
+          {out, 0} -> {:ok, out}
+          {out, _status} -> {:error, out}
+        end
+      end)
+
+    on_exit(fn -> :ssh.stop_daemon(daemon) end)
+
+    {:ok, host} =
+      Hosts.create_host(user.id, %{
+        name: "real-tmux",
+        ip: "127.0.0.1",
+        port: port,
+        username: "tester",
+        authType: "password",
+        password: "secret"
+      })
+
+    run = fn args ->
+      {out, 0} = System.cmd("tmux", args, opts)
+      out
+    end
+
+    {host, run}
+  end
+
+  defp ssh_host(handler) do
     {:ok, _} = Application.ensure_all_started(:ssh)
     dir = Path.join(System.tmp_dir!(), "termelix_orch_#{unique()}")
     File.mkdir_p!(dir)
@@ -520,19 +611,6 @@ defmodule Termelix.Tmux.OrchestratorTest do
         "-q"
       ])
 
-    sink = start_supervised!({Agent, fn -> [] end}, id: {:sink, unique()})
-
-    handler = fn command ->
-      cmd = to_string(command)
-      Agent.update(sink, &[cmd | &1])
-
-      cond do
-        String.contains?(cmd, "TERMELIX-TMUX:version") -> {:ok, overview_fixture()}
-        String.contains?(cmd, "capture-pane -p -J -t") -> {:ok, "Do you want to proceed? [y/N]"}
-        true -> {:ok, ""}
-      end
-    end
-
     {:ok, daemon} =
       :ssh.daemon(0,
         system_dir: String.to_charlist(dir),
@@ -542,7 +620,7 @@ defmodule Termelix.Tmux.OrchestratorTest do
       )
 
     on_exit(fn -> File.rm_rf(dir) end)
-    {daemon |> :ssh.daemon_info() |> elem(1) |> Keyword.fetch!(:port), daemon, sink}
+    {daemon |> :ssh.daemon_info() |> elem(1) |> Keyword.fetch!(:port), daemon}
   end
 
   # Unwrapped from the `/bin/sh -c '<escaped script>'` shim, so the assertions read as the

@@ -155,6 +155,69 @@ defmodule TermelixWeb.HostControllerTest do
                |> json_response(400)
     end
 
+    test "keeps the texts in terminalConfig and statsConfig on every write", ctx do
+      terminal = %{
+        "theme" => "dracula",
+        "fontFamily" => "JetBrains Mono",
+        "fontSize" => 14,
+        "moshCommand" => "mosh-server new -p 60010",
+        "startupSnippetId" => "42",
+        "note" => ~s([1, 2]),
+        "environmentVariables" => [%{"key" => "LANG", "value" => "de_AT.UTF-8"}]
+      }
+
+      stats = %{"enabledWidgets" => ["cpu", "memory"], "interval" => 5}
+
+      host =
+        authed(ctx.token)
+        |> post_json("/host/db/host", %{
+          name: "texts",
+          ip: "10.0.0.8",
+          port: 22,
+          username: "root",
+          authType: "password",
+          password: "pw",
+          terminalConfig: terminal,
+          statsConfig: Jason.encode!(stats)
+        })
+        |> json_response(200)
+
+      assert host["terminalConfig"] == terminal
+      assert host["statsConfig"] == stats
+
+      updated =
+        authed(ctx.token)
+        |> put_json("/host/db/host/#{host["id"]}", Map.put(host, "name", "renamed"))
+        |> json_response(200)
+
+      assert updated["terminalConfig"] == terminal
+      assert updated["statsConfig"] == stats
+    end
+
+    test "removes a secret from JSON text inside terminalConfig", ctx do
+      host =
+        authed(ctx.token)
+        |> post_json("/host/db/host", %{
+          name: "text-secret",
+          ip: "10.0.0.9",
+          port: 22,
+          username: "root",
+          authType: "password",
+          password: "pw",
+          terminalConfig: %{
+            old: Jason.encode!(%{sudoPassword: "LEAK", theme: "nord"}),
+            list: [Jason.encode!([%{password: "LEAK"}])],
+            twice: Jason.encode!(Jason.encode!(%{password: "LEAK"}))
+          }
+        })
+        |> json_response(200)
+
+      refute Repo.get(Host, host["id"]).terminalConfig =~ "LEAK"
+
+      assert host["terminalConfig"] ==
+               %{"old" => ~s({"theme":"nord"}), "list" => ["[{}]"], "twice" => ~s("{}")}
+    end
+
     test "strips a nested password/keyPassword from statsConfig and terminalConfig", ctx do
       %{token: token, user: user, host_id: id} = ctx
 
@@ -272,6 +335,73 @@ defmodule TermelixWeb.HostControllerTest do
 
         assert host["enableTmuxShell"] === expected
       end
+    end
+  end
+
+  # The macOS client leaves the field out for these hosts, because it never sees the stored value.
+  # Renaming the host there used to delete the password.
+  describe "the optional password of a key or credential host" do
+    setup %{token: token} do
+      %{"id" => id} =
+        authed(token)
+        |> post_json("/host/db/host", credential_host(%{password: "opt-s3cret"}))
+        |> json_response(200)
+
+      %{host_id: id}
+    end
+
+    defp credential_host(extra) do
+      Map.merge(
+        %{
+          name: "opt",
+          ip: "10.0.0.9",
+          port: 22,
+          username: "root",
+          authType: "credential",
+          credentialId: nil
+        },
+        extra
+      )
+    end
+
+    defp put_host(ctx, body) do
+      authed(ctx.token) |> put_json("/host/db/host/#{ctx.host_id}", body) |> json_response(200)
+    end
+
+    defp stored_password(ctx), do: Hosts.get_for_user(ctx.host_id, ctx.user.id).password
+
+    test "a PUT without the field keeps it", ctx do
+      assert put_host(ctx, credential_host(%{name: "renamed"}))["hasPassword"] == true
+      assert stored_password(ctx) == "opt-s3cret"
+    end
+
+    test "a new value replaces it, an empty one or null clears it", ctx do
+      put_host(ctx, credential_host(%{password: "rotated"}))
+      assert stored_password(ctx) == "rotated"
+
+      for cleared <- ["", nil] do
+        put_host(ctx, credential_host(%{password: "again"}))
+        assert put_host(ctx, credential_host(%{password: cleared}))["hasPassword"] == false
+        assert stored_password(ctx) == nil
+      end
+    end
+
+    test "the same holds for a key host", ctx do
+      put_host(ctx, credential_host(%{authType: "key", password: "for-the-key-host"}))
+
+      put_host(ctx, credential_host(%{authType: "key", name: "renamed"}))
+      assert stored_password(ctx) == "for-the-key-host"
+
+      put_host(ctx, credential_host(%{authType: "key", password: nil}))
+      assert stored_password(ctx) == nil
+    end
+
+    test "a password host that becomes a key host does not keep its login password", ctx do
+      put_host(ctx, credential_host(%{authType: "password", password: "login"}))
+      assert stored_password(ctx) == "login"
+
+      put_host(ctx, credential_host(%{authType: "key"}))
+      assert stored_password(ctx) == nil
     end
   end
 
@@ -611,13 +741,41 @@ defmodule TermelixWeb.HostControllerTest do
       authed(token)
       |> patch_json("/host/bulk-update", %{
         hostIds: [a],
-        updates: %{statsConfig: %{memory: true, password: "LEAK"}}
+        updates: %{
+          statsConfig: %{
+            memory: true,
+            password: "LEAK",
+            view: "compact",
+            text: Jason.encode!(%{password: "LEAK"})
+          }
+        }
       })
       |> json_response(200)
 
       stored = Repo.get(Host, a).statsConfig
       refute stored =~ "LEAK"
-      assert Jason.decode!(stored) == %{"cpu" => true, "memory" => true}
+
+      assert Jason.decode!(stored) ==
+               %{"cpu" => true, "memory" => true, "view" => "compact", "text" => "{}"}
+    end
+
+    test "a secret in an old statsConfig is not returned, and the next patch removes it", ctx do
+      %{token: token, host_ids: [a, _b]} = ctx
+      old = %{m: %{password: "LEAK"}, t: Jason.encode!(%{password: "LEAK"}), view: "list"}
+
+      Repo.get(Host, a)
+      |> Ecto.Changeset.change(%{statsConfig: Jason.encode!(old)})
+      |> Repo.update!()
+
+      clean = %{"m" => %{}, "t" => "{}", "view" => "list"}
+      listed = authed(token) |> get("/host/db/host") |> json_response(200)
+      assert Enum.find(listed, &(&1["id"] == a))["statsConfig"] == clean
+
+      authed(token)
+      |> patch_json("/host/bulk-update", %{hostIds: [a], updates: %{statsConfig: %{cpu: true}}})
+      |> json_response(200)
+
+      assert Jason.decode!(Repo.get(Host, a).statsConfig) == Map.put(clean, "cpu", true)
     end
 
     test "cannot update another user's hosts (404, and they are untouched)", ctx do

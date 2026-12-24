@@ -110,13 +110,15 @@ defmodule Termelix.Revocation do
       # between an action and the credential that took it.
       keys: ApiKeys.deactivate_all_for_user(user_id),
       # And the access tickets — a ticket is a credential a holder can redeem into a working agent
-      # key at any time, so a revoked user's tickets must go with their keys. Two surfaces: the
-      # tickets this user OWNS (the authority the ticket acts as), and the tickets minted from THIS
-      # user's break-glass activations — those are owned by the host owner, so the owner sweep alone
-      # would miss them. Both cascade-deactivate the derived keys they minted, which is what makes a
-      # queued prompt held under one of those keys drop at flush.
+      # key at any time, so a revoked user's tickets must go with their keys. Three surfaces: the
+      # tickets this user OWNS (the authority the ticket acts as), the tickets they minted on a host
+      # of somebody else, and the tickets minted from THIS user's break-glass activations — the last
+      # two are owned by the host owner, so the owner sweep alone would miss them. All three
+      # cascade-deactivate the derived keys they minted, which is what makes a queued prompt held
+      # under one of those keys drop at flush.
       tickets:
         AccessTickets.deactivate_all_for_owner(user_id) +
+          AccessTickets.deactivate_all_minted_by(user_id) +
           AccessTickets.revoke_for_requester(user_id),
       # And the agent-hook tokens — the same reasoning as API keys, one rung narrower. Each is a
       # long-lived per-pane credential a hook feed presents to WRITE ground truth; left active, a

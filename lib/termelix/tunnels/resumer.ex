@@ -273,9 +273,10 @@ defmodule Termelix.Tunnels.Resumer do
   defp endpoint_host(entry), do: to_string(entry["endpointHost"])
 
   # The editor stores this in SECONDS (its default is 10) while `connect/2` reads
-  # milliseconds — `TunnelTab.tsx` does the ×1000 on the way out and `HostEditor.tsx` forgets
-  # to. That fork bug is not inherited here: a 10 ms backoff base would turn one dead host into
-  # a tight reconnect loop. Anything unusable falls through to `connect/2`'s own 5 s default.
+  # milliseconds. The web client converts both of its connect requests with one helper
+  # (`retryIntervalMs`), and this is the server's counterpart. Without it a 10 ms backoff base
+  # would turn one dead host into a tight reconnect loop. Anything unusable falls through to
+  # `connect/2`'s own 5 s default.
   defp retry_interval_ms(entry) do
     case entry["retryInterval"] do
       seconds when is_integer(seconds) and seconds > 0 -> seconds * 1000

@@ -137,8 +137,9 @@ defmodule Termelix.SSH.Sftp do
 
   @doc """
   Read a text-or-binary file. Returns `{:ok, %{content, path, encoding}}` with `encoding`
-  either `"utf8"` (content is the raw text) or `"base64"` (content is base64-encoded binary),
-  matching `readSSHFile`. Files above the 500 MB cap yield `{:error, {:too_large, size}}`.
+  either `"utf8"` (content is the raw text) or `"base64"` (content is base64-encoded binary, or
+  text in another encoding, which JSON cannot carry), matching `readSSHFile`. Files above the
+  500 MB cap yield `{:error, {:too_large, size}}`.
   """
   @spec read_file(integer() | String.t(), String.t(), String.t()) :: result()
   def read_file(host_id, user_id, path) do
@@ -168,19 +169,21 @@ defmodule Termelix.SSH.Sftp do
   Write `content` to `path`, preserving the existing file's permission bits when it already
   exists (best-effort chmod, like the Node route). Returns `{:ok, %{message, path, toast}}`.
 
-  `encoding` is optional — no current client (`ssh-file-operations-api.ts`, the mobile
-  `main-axios.ts`) ever sends it, both writing back exactly what `read_file/3` handed them
-  with no flag. `"base64"` forces a decode and `"utf8"` forces literal bytes; anything else
-  (`nil` included) falls back to the sniffing heuristic that write-back-what-was-read round
-  trip depends on: `content` is treated as base64 only when it decodes and re-encodes to the
-  exact same string, otherwise as literal UTF-8 text.
+  `encoding` is the one `read_file/3` answered: `"base64"` content is decoded, `"utf8"` content
+  is written as it is. The web and macOS clients send it.
+
+  Without it (`nil`, or a value we do not know) the content is text. A token or a hash that
+  happens to be valid base64 is written as it is. There is one exception, for the mobile app up
+  to 0.5.3 and web tabs from before 0.5.4: they save a binary file as the base64 text they were
+  given and do not say so. Base64 that replaces a file `read_file/3` would answer as base64 is
+  therefore decoded.
   """
   @spec write_file(integer() | String.t(), String.t(), String.t(), binary(), String.t() | nil) ::
           result()
   def write_file(host_id, user_id, path, content, encoding \\ nil) do
     with_channel(host_id, user_id, fn _conn, chan ->
       pth = String.to_charlist(path)
-      bytes = decode_write_content(content, encoding)
+      bytes = write_bytes(chan, pth, content, encoding)
       preserved = preserved_mode(chan, pth)
 
       case :ssh_sftp.write_file(chan, pth, bytes, @connect_timeout) do
@@ -266,13 +269,14 @@ defmodule Termelix.SSH.Sftp do
   @doc """
   Create an empty file `name` inside `dir` (`touch` semantics: create when missing, leave an
   existing file's content intact — never truncate). Mirrors the Node `createFile` route
-  response. Returns `{:ok, %{message, path, toast}}`.
+  response. Returns `{:ok, %{message, path, toast}}`, or `{:error, :invalid_name}` when `name`
+  is not a single entry name.
   """
   @spec create_file(integer() | String.t(), String.t(), String.t(), String.t()) :: result()
   def create_file(host_id, user_id, dir, name) do
     full = join_path(dir, name)
 
-    with_channel(host_id, user_id, fn _conn, chan ->
+    with_named_entry(host_id, user_id, name, fn chan ->
       pth = String.to_charlist(full)
 
       case :ssh_sftp.read_file_info(chan, pth, @connect_timeout) do
@@ -297,15 +301,16 @@ defmodule Termelix.SSH.Sftp do
   end
 
   @doc """
-  Create directory `name` inside `dir` with `mkdir -p` semantics (intermediate directories
+  Create directory `name` inside `dir` with `mkdir -p` semantics (missing directories in `dir`
   are created, an already-existing target is a success). Mirrors the Node `createFolder`
-  route response. Returns `{:ok, %{message, path, toast}}`.
+  route response. Returns `{:ok, %{message, path, toast}}`, or `{:error, :invalid_name}` when
+  `name` is not a single entry name.
   """
   @spec create_folder(integer() | String.t(), String.t(), String.t(), String.t()) :: result()
   def create_folder(host_id, user_id, dir, name) do
     full = join_path(dir, name)
 
-    with_channel(host_id, user_id, fn _conn, chan ->
+    with_named_entry(host_id, user_id, name, fn chan ->
       case make_dir_p(chan, full) do
         :ok -> {:ok, create_folder_success(full)}
         {:error, reason} -> {:error, classify(reason)}
@@ -338,13 +343,14 @@ defmodule Termelix.SSH.Sftp do
   @doc """
   Rename `old_path` to `new_name` within its own directory (`mv`). `new_name` is a bare name;
   the directory is taken from `old_path`, matching the Node `renameItem` route. Returns
-  `{:ok, %{message, oldPath, newPath, toast}}`.
+  `{:ok, %{message, oldPath, newPath, toast}}`, or `{:error, :invalid_name}` when `new_name` is
+  not a single entry name (`move_item/4` is the call for another directory).
   """
   @spec rename_item(integer() | String.t(), String.t(), String.t(), String.t()) :: result()
   def rename_item(host_id, user_id, old_path, new_name) do
     new_path = rename_target(old_path, new_name)
 
-    with_channel(host_id, user_id, fn _conn, chan ->
+    with_named_entry(host_id, user_id, new_name, fn chan ->
       case rename(chan, old_path, new_path) do
         :ok -> {:ok, rename_success(old_path, new_path)}
         {:error, reason} -> {:error, classify(reason)}
@@ -998,6 +1004,16 @@ defmodule Termelix.SSH.Sftp do
     :ssh_sftp.rename(chan, String.to_charlist(from), String.to_charlist(to), @connect_timeout)
   end
 
+  # A name with a slash is a path: a rename to "../x" moved the file out of the directory the user
+  # was looking at, and the answer was a success.
+  defp with_named_entry(host_id, user_id, name, fun) do
+    if name in ["", ".", ".."] or String.contains?(name, ["/", <<0>>]) do
+      {:error, :invalid_name}
+    else
+      with_channel(host_id, user_id, fn _conn, chan -> fun.(chan) end)
+    end
+  end
+
   # Node: `oldDir = oldPath.slice(0, lastIndexOf("/") + 1); newPath = oldDir + newName`.
   defp rename_target(old_path, new_name) do
     case last_slash_index(old_path) do
@@ -1221,7 +1237,7 @@ defmodule Termelix.SSH.Sftp do
   # --- content helpers ------------------------------------------------------
 
   defp content_response(data, path) do
-    if detect_binary?(data) do
+    if base64?(data) do
       %{content: Base.encode64(data), path: path, encoding: "base64"}
     else
       %{content: data, path: path, encoding: "utf8"}
@@ -1236,64 +1252,39 @@ defmodule Termelix.SSH.Sftp do
     }
   end
 
-  # An explicit `encoding` is authoritative: skip the sniff heuristic entirely.
-  defp decode_write_content(content, "base64") do
+  # Binary data, and text that is not UTF-8: a JSON string cannot hold either.
+  defp base64?(data), do: detect_binary?(data) or not String.valid?(data)
+
+  defp write_bytes(_chan, _pth, content, "utf8"), do: content
+
+  defp write_bytes(_chan, _pth, content, "base64") do
     case Base.decode64(content) do
       {:ok, decoded} -> decoded
       # Not actually valid base64 despite the flag — write it literally rather than
       # corrupting or rejecting content the caller may not control.
-      :error -> to_string(content)
-    end
-  end
-
-  defp decode_write_content(content, "utf8"), do: to_string(content)
-  defp decode_write_content(content, _no_explicit_encoding), do: decode_write_content(content)
-
-  # Mirrors the Node heuristic: treat `content` as base64 only when it decodes and re-encodes
-  # to the exact same string; otherwise write it as UTF-8 text. `Base.decode64/1` is already
-  # strict (valid alphabet, length, and padding placement), so the re-encode comparison only
-  # ever rejects *non-canonical* padding — discarded bits that are not zero, e.g. "aGj="
-  # (decodes to "hh" but re-encodes to "aGk="). Checking that takes a constant-time look at
-  # the final quantum instead of a full-content re-encode + compare, with identical outcomes.
-  defp decode_write_content(content) when is_binary(content) do
-    case Base.decode64(content) do
-      {:ok, decoded} -> if canonical_base64?(content), do: decoded, else: content
       :error -> content
     end
   end
 
-  defp decode_write_content(content), do: to_string(content)
-
-  # A strict-decodable string re-encodes to itself iff the bits discarded by the padding are
-  # zero (or there is no padding). Only reachable after a successful strict decode, so the
-  # final characters are guaranteed to be alphabet chars (or "=").
-  defp canonical_base64?(content) do
-    size = byte_size(content)
-
-    cond do
-      # Only "" is shorter than one quantum; it round-trips trivially.
-      size < 4 ->
-        true
-
-      # "xx==": 2 chars encode 1 byte (8 of 12 bits) — low 4 bits of the 2nd char must be 0.
-      :binary.at(content, size - 2) == ?= ->
-        band(b64_value(:binary.at(content, size - 3)), 0xF) == 0
-
-      # "xxx=": 3 chars encode 2 bytes (16 of 18 bits) — low 2 bits of the 3rd char must be 0.
-      :binary.at(content, size - 1) == ?= ->
-        band(b64_value(:binary.at(content, size - 2)), 0x3) == 0
-
-      # No padding and a strict-decodable length: every bit is significant.
-      true ->
-        true
+  # See `write_file/5`. The file is read only when the content is valid base64.
+  defp write_bytes(chan, pth, content, _no_encoding) do
+    with {:ok, decoded} <- Base.decode64(content),
+         true <- served_as_base64?(chan, pth) do
+      decoded
+    else
+      _ -> content
     end
   end
 
-  defp b64_value(c) when c in ?A..?Z, do: c - ?A
-  defp b64_value(c) when c in ?a..?z, do: c - ?a + 26
-  defp b64_value(c) when c in ?0..?9, do: c - ?0 + 52
-  defp b64_value(?+), do: 62
-  defp b64_value(?/), do: 63
+  defp served_as_base64?(chan, pth) do
+    with {:ok, fi} <- :ssh_sftp.read_file_info(chan, pth, @connect_timeout),
+         true <- regular_file?(fi) and (file_info(fi, :size) || 0) <= @max_read_size,
+         {:ok, data} <- :ssh_sftp.read_file(chan, pth, @connect_timeout) do
+      base64?(data)
+    else
+      _ -> false
+    end
+  end
 
   # Best-effort: capture the existing regular file's permission bits so `write_file` can
   # restore them afterwards (a truncating write can otherwise reset the mode).

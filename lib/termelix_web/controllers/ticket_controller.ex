@@ -47,6 +47,9 @@ defmodule TermelixWeb.TicketController do
       {:error, :duration_required} ->
         error(conn, 400, "A positive durationSeconds is required")
 
+      {:error, :invalid_uses} ->
+        error(conn, 400, "maxUses must be a positive number. Leave it out for no limit")
+
       {:error, _reason} ->
         error(conn, 500, "Could not mint the ticket")
     end

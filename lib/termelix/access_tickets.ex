@@ -57,8 +57,8 @@ defmodule Termelix.AccessTickets do
   time-limited grant ends with the grant.
 
   `attrs` (string or atom keys): `hostId`, `scopes` (list), `durationSeconds`, optional `maxUses`
-  (absent ⇒ unlimited), optional `label`. Duration and uses are capped at the live policy inside
-  `create_ticket/1`. Returns `{:ok, ticket, secret}` — the secret ONCE.
+  (absent ⇒ unlimited, see `parse_uses/2`), optional `label`. Duration and uses are capped at the
+  live policy inside `create_ticket/1`. Returns `{:ok, ticket, secret}` — the secret ONCE.
   """
   @spec mint(User.t(), map()) ::
           {:ok, AccessTicket.t(), String.t()}
@@ -68,6 +68,7 @@ defmodule Termelix.AccessTickets do
              | :invalid_host_id
              | :scopes_required
              | :duration_required
+             | :invalid_uses
              | {:unknown_scopes, [String.t()]}
              | Ecto.Changeset.t()}
   def mint(%User{} = minter, attrs) do
@@ -75,14 +76,15 @@ defmodule Termelix.AccessTickets do
          %Host{} = host <- fetch_host(host_id),
          {:ok, authority} <- authorize_manage(minter, host_id),
          {:ok, scopes} <- validate_scopes(attrs),
-         {:ok, duration} <- fetch_duration(attrs) do
+         {:ok, duration} <- fetch_duration(attrs),
+         {:ok, uses} <- parse_uses(attrs, ["maxUses", :maxUses, "max_uses", :max_uses]) do
       create_ticket(%{
         owner_id: host.userId,
         created_by: minter.id,
         host_id: host_id,
         scopes: scopes,
         duration_seconds: Rbac.cap_duration(authority, duration),
-        max_uses: fetch_uses(attrs),
+        max_uses: uses,
         label: string_or_nil(get(attrs, ["label", :label]))
       })
     end
@@ -153,7 +155,8 @@ defmodule Termelix.AccessTickets do
     4. Owner account status: `:owner_unavailable` (owner deleted) or `:locked` (owner locked out).
        There is NO `isActive`/`disabled` column on `users`, so account status is DELETION +
        LOGIN-LOCKOUT only.
-    5. Owner still owns the host: `:host_unavailable` (no use burned).
+    5. Owner still owns the host: `:host_unavailable` (no use burned). The right the ticket was
+       minted on still exists: else `:revoked` (no use burned, see `backed?/1`).
     6. ATOMIC use-decrement — one conditional `update_all` that re-checks active + uses>0, so a
        lost race or a just-revoked ticket yields `:exhausted` with no phantom redemption. Wrapped in
        a transaction with step 7 so a mint failure rolls the decrement back.
@@ -183,6 +186,7 @@ defmodule Termelix.AccessTickets do
          :ok <- post_possession(ticket),
          {:ok, owner} <- owner_status(ticket, ip),
          :ok <- owner_owns_host(ticket),
+         :ok <- still_backed(ticket),
          {:ok, result} <- decrement_and_mint(ticket, ctx) do
       audit_redemption(owner, ticket, result, ctx)
       {:ok, Map.take(result, [:token, :expiresAt, :hostId, :scopes])}
@@ -255,6 +259,34 @@ defmodule Termelix.AccessTickets do
     if Repo.exists?(from h in Host, where: h.id == ^host_id and h.userId == ^owner_id),
       do: :ok,
       else: {:error, :host_unavailable}
+  end
+
+  defp still_backed(ticket), do: if(backed?(ticket), do: :ok, else: {:error, :revoked})
+
+  # Whether the right a ticket was minted on still exists. The ticket acts as the host OWNER, so
+  # nothing else notices when the person who minted it loses a grant, the admin role or the
+  # account.
+  #
+  #   * Minted directly: the minter must still be allowed to share the host.
+  #   * Break-glass, reviewed by an admin: that decision stands until somebody revokes the ticket.
+  #   * Break-glass, approved without a review because the requester had access: they must still
+  #     have it. Without the request row the requester's account is gone (ON DELETE CASCADE).
+  defp backed?(%AccessTicket{requestId: nil} = ticket),
+    do: holds?(ticket.createdBy, &Rbac.sharing_authority(&1, ticket.hostId))
+
+  defp backed?(%AccessTicket{} = ticket) do
+    case Repo.get(TicketRequest, ticket.requestId) do
+      %TicketRequest{reviewedBy: reviewer} when is_binary(reviewer) -> true
+      %TicketRequest{requesterId: id} -> holds?(id, &Rbac.access_authority(&1, ticket.hostId))
+      nil -> false
+    end
+  end
+
+  defp holds?(user_id, authority) do
+    case is_binary(user_id) && Accounts.get_user(user_id) do
+      %User{} = user -> authority.(user) != :none
+      _ -> false
+    end
   end
 
   # The TOCTOU fix and the mint, in one transaction. The conditional update_all re-checks active +
@@ -385,11 +417,41 @@ defmodule Termelix.AccessTickets do
           select: t.id
       )
 
-    {count, _} =
-      Repo.update_all(from(t in AccessTicket, where: t.id in ^ids), set: [isActive: false])
+    deactivate_tickets(ids)
+  end
 
-    deactivate_derived_keys(ids)
-    count
+  @doc """
+  Deactivate every active ticket `user_id` MINTED directly AND their derived keys, returning the
+  ticket count.
+
+  The holder of a `manage` grant and an admin mint tickets on hosts of somebody else. Those
+  tickets are owned by the host owner, so `deactivate_all_for_owner/1` misses them. A break-glass
+  ticket names the admin who approved it in the same column. It belongs to the requester and is
+  left alone here.
+  """
+  @spec deactivate_all_minted_by(String.t()) :: non_neg_integer()
+  def deactivate_all_minted_by(user_id) do
+    ids =
+      Repo.all(
+        from t in AccessTicket,
+          where: t.createdBy == ^user_id and is_nil(t.requestId) and t.isActive == true,
+          select: t.id
+      )
+
+    deactivate_tickets(ids)
+  end
+
+  @doc """
+  Deactivate the active tickets for `host_id` whose right has ended AND their derived keys,
+  returning the ticket count. Called when a grant on the host is revoked: redemption checks the
+  same rule, but a key that was redeemed before would work until its session ends.
+  """
+  @spec deactivate_unbacked(integer()) :: non_neg_integer()
+  def deactivate_unbacked(host_id) do
+    Repo.all(from t in AccessTicket, where: t.hostId == ^host_id and t.isActive == true)
+    |> Enum.reject(&backed?/1)
+    |> Enum.map(& &1.id)
+    |> deactivate_tickets()
   end
 
   @doc """
@@ -409,14 +471,7 @@ defmodule Termelix.AccessTickets do
           select: r.ticketId
       )
 
-    {count, _} =
-      Repo.update_all(
-        from(t in AccessTicket, where: t.id in ^ticket_ids and t.isActive == true),
-        set: [isActive: false]
-      )
-
-    deactivate_derived_keys(ticket_ids)
-    count
+    deactivate_tickets(ticket_ids)
   end
 
   @doc """
@@ -437,11 +492,7 @@ defmodule Termelix.AccessTickets do
           select: t.id
       )
 
-    {count, _} =
-      Repo.update_all(from(t in AccessTicket, where: t.id in ^ids), set: [isActive: false])
-
-    deactivate_derived_keys(ids)
-    count
+    deactivate_tickets(ids)
   end
 
   @doc "The public shape of a ticket: everything except anything that could be replayed."
@@ -466,7 +517,38 @@ defmodule Termelix.AccessTickets do
     }
   end
 
+  @doc """
+  The use limit a caller asked for, under the first of `keys` that has a value: a positive integer,
+  or nil (no limit) when there is none. Anything else is `:invalid_uses`. A limit that was
+  understood as "none" would turn a typo into a ticket without a limit.
+  """
+  @spec parse_uses(map(), [term()]) :: {:ok, pos_integer() | nil} | {:error, :invalid_uses}
+  def parse_uses(attrs, keys) do
+    case keys |> Enum.map(&Map.get(attrs, &1)) |> Enum.reject(&is_nil/1) do
+      [] ->
+        {:ok, nil}
+
+      [value | _] ->
+        case parse_int(value) do
+          n when is_integer(n) and n > 0 -> {:ok, n}
+          _ -> {:error, :invalid_uses}
+        end
+    end
+  end
+
   # --- internals --------------------------------------------------------------
+
+  # The tickets and the keys they minted, as one step. Returns how many tickets were still active.
+  defp deactivate_tickets(ids) do
+    {count, _} =
+      Repo.update_all(
+        from(t in AccessTicket, where: t.id in ^ids and t.isActive == true),
+        set: [isActive: false]
+      )
+
+    deactivate_derived_keys(ids)
+    count
+  end
 
   defp deactivate_derived_keys([]), do: 0
 
@@ -523,13 +605,6 @@ defmodule Termelix.AccessTickets do
          ]) do
       {:ok, n} when n > 0 -> {:ok, n}
       _ -> {:error, :duration_required}
-    end
-  end
-
-  defp fetch_uses(attrs) do
-    case get(attrs, ["maxUses", :maxUses, "max_uses", :max_uses]) do
-      nil -> nil
-      value -> parse_int(value)
     end
   end
 

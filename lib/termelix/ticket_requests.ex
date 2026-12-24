@@ -119,44 +119,45 @@ defmodule Termelix.TicketRequests do
 
   @doc """
   Approve a pending request. Uses are ADMIN-controlled (`grantedUses`, capped at
-  `ticket_max_uses`, nil ⇒ unlimited); the granted duration is `min(grantedDuration ‖ requested,
-  ticket_max_duration_seconds)`. NO ticket is minted and the clock does NOT start — approval is a
-  grant, not access. Returns `{:ok, request}`.
+  `ticket_max_uses`, absent ⇒ unlimited, anything but a positive number is `:invalid_uses`); the
+  granted duration is `min(grantedDuration ‖ requested, ticket_max_duration_seconds)`. NO ticket is
+  minted and the clock does NOT start — approval is a grant, not access. Returns `{:ok, request}`.
   """
   @spec approve(User.t(), String.t(), map()) ::
-          {:ok, TicketRequest.t()} | {:error, :not_found | :not_pending | Ecto.Changeset.t()}
+          {:ok, TicketRequest.t()}
+          | {:error, :not_found | :not_pending | :invalid_uses | Ecto.Changeset.t()}
   def approve(%User{} = admin, request_id, attrs \\ %{}) do
     case Repo.get(TicketRequest, request_id) do
-      nil ->
-        {:error, :not_found}
+      nil -> {:error, :not_found}
+      %TicketRequest{state: "pending"} = request -> do_approve(admin, request, attrs)
+      %TicketRequest{} -> {:error, :not_pending}
+    end
+  end
 
-      %TicketRequest{state: "pending"} = request ->
-        base =
-          get_int(attrs, [
-            "grantedDuration",
-            :grantedDuration,
-            "granted_duration",
-            :granted_duration
-          ])
+  defp do_approve(admin, request, attrs) do
+    uses_keys = ["grantedUses", :grantedUses, "granted_uses", :granted_uses]
 
-        requested = request.requestedDurationSeconds
-        granted_duration = min(base || requested, Settings.ticket_max_duration_seconds())
+    with {:ok, uses} <- AccessTickets.parse_uses(attrs, uses_keys) do
+      base =
+        get_int(attrs, [
+          "grantedDuration",
+          :grantedDuration,
+          "granted_duration",
+          :granted_duration
+        ])
 
-        granted_uses =
-          cap_uses(get_int(attrs, ["grantedUses", :grantedUses, "granted_uses", :granted_uses]))
+      requested = request.requestedDurationSeconds
+      granted_duration = min(base || requested, Settings.ticket_max_duration_seconds())
 
-        request
-        |> TicketRequest.changeset(%{
-          state: "approved",
-          grantedDurationSeconds: granted_duration,
-          grantedUses: granted_uses,
-          reviewedBy: admin.id,
-          reviewedAt: iso_now()
-        })
-        |> Repo.update()
-
-      %TicketRequest{} ->
-        {:error, :not_pending}
+      request
+      |> TicketRequest.changeset(%{
+        state: "approved",
+        grantedDurationSeconds: granted_duration,
+        grantedUses: uses && min(uses, Settings.ticket_max_uses()),
+        reviewedBy: admin.id,
+        reviewedAt: iso_now()
+      })
+      |> Repo.update()
     end
   end
 
@@ -463,10 +464,6 @@ defmodule Termelix.TicketRequests do
       _ -> {:error, :duration_required}
     end
   end
-
-  defp cap_uses(nil), do: nil
-  defp cap_uses(n) when is_integer(n) and n > 0, do: min(n, Settings.ticket_max_uses())
-  defp cap_uses(_), do: nil
 
   defp reason(attrs), do: to_string_or_nil(get(attrs, ["reason", :reason]))
 

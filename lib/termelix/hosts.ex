@@ -13,6 +13,7 @@ defmodule Termelix.Hosts do
 
   alias Termelix.Repo
   alias Termelix.Credentials
+  alias Termelix.HostBlob
   alias Termelix.Hosts.ProxyChain
   alias Termelix.Schema.{Host, SshCredential}
   alias Termelix.Crypto.{UserKeyManager, DataCrypto, FieldCrypto}
@@ -28,12 +29,6 @@ defmodule Termelix.Hosts do
   # Boolean columns `bulk_update_hosts/3` may write. `folder` and `statsConfig` are allowed
   # too but are not plain flag flips — see the function.
   @bulk_fields ~w(pin enableTerminal enableTunnel enableFileManager enableTmuxMonitor)a
-
-  # Keys `merge_stats_config/3` must never let survive into the unencrypted `statsConfig`
-  # column, at any depth — the same set `TermelixWeb.HostParams.scrub_blob_secrets/1`
-  # strips from statsConfig/terminalConfig on the single-host create/update path, kept here
-  # too so the bulk path cannot merge one in behind that guard's back.
-  @blob_secret_keys ~w(sudoPassword password keyPassword)
 
   @doc """
   All of a user's hosts. With `decrypt: true` (default) secrets are decrypted in-memory
@@ -244,7 +239,8 @@ defmodule Termelix.Hosts do
   re-encrypted under the user's DEK using the real row id (same second-pass pattern as
   `create_host`), and the update + encryption pass run in one transaction. A private key
   present in `attrs` is format-checked exactly as on create (`validate_key_formats/1`);
-  one that is absent is not re-checked, since what is stored is ciphertext. Returns the
+  one that is absent is not re-checked, since what is stored is ciphertext. A new `authType`
+  without a password drops the stored one, which belonged to the old type. Returns the
   decrypted `Host`, or `{:error, :not_found}` when the host is not owned by the user
   (ownership enforced; a body `userId` is never trusted).
   """
@@ -262,6 +258,7 @@ defmodule Termelix.Hosts do
           attrs =
             attrs
             |> Map.put(:updatedAt, now)
+            |> drop_password_of_old_auth_type(host)
             |> split_proxy_chain(host, user_id)
 
           provided_secrets = Enum.filter(@secret_fields, &Map.has_key?(attrs, &1))
@@ -273,6 +270,14 @@ defmodule Termelix.Hosts do
           end
       end
     end)
+  end
+
+  # An editor that turns a password host into a key host does not show the old password, so it
+  # cannot say that it is still stored.
+  defp drop_password_of_old_auth_type(attrs, stored) do
+    if Map.get(attrs, :authType, stored.authType) == stored.authType,
+      do: attrs,
+      else: Map.put_new(attrs, :password, nil)
   end
 
   # A `socks5ProxyChain` given as nodes (a list, or JSON text from an internal caller) is split
@@ -414,13 +419,12 @@ defmodule Termelix.Hosts do
   defp put_folder(changes, _updates), do: changes
 
   defp merge_stats_config(user_id, owned, %{"statsConfig" => patch}) when is_map(patch) do
-    patch = scrub_blob_secrets(patch)
-
     Enum.flat_map(owned, fn host ->
       case decode_config(host.statsConfig) do
         {:ok, existing} ->
           write_host_config(user_id, host.id,
-            statsConfig: Jason.encode!(Map.merge(existing, patch))
+            statsConfig:
+              existing |> Map.merge(patch) |> HostBlob.drop_secrets() |> Jason.encode!()
           )
 
           []
@@ -432,23 +436,6 @@ defmodule Termelix.Hosts do
   end
 
   defp merge_stats_config(_user_id, _owned, _updates), do: []
-
-  # RECURSIVE, matching `HostParams.scrub_blob_secrets/1`: a top-level-only drop would
-  # let a nested `{"widget":{"password":"x"}}` patch straight through `Map.merge/2`.
-  defp scrub_blob_secrets(config) when is_map(config) do
-    config
-    |> Enum.reject(fn {key, _value} -> blob_secret_key?(key) end)
-    |> Map.new(fn {key, value} -> {key, scrub_blob_secrets(value)} end)
-  end
-
-  defp scrub_blob_secrets(config) when is_list(config),
-    do: Enum.map(config, &scrub_blob_secrets/1)
-
-  defp scrub_blob_secrets(config), do: config
-
-  defp blob_secret_key?(key) when is_atom(key), do: blob_secret_key?(Atom.to_string(key))
-  defp blob_secret_key?(key) when is_binary(key), do: key in @blob_secret_keys
-  defp blob_secret_key?(_key), do: false
 
   # Ownership is re-stated in the per-host statement so the write can never widen beyond the
   # rows the batch query already proved are the caller's.

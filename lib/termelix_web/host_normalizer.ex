@@ -9,6 +9,7 @@ defmodule TermelixWeb.HostNormalizer do
   `normalize_legacy_protocol/1`).
   """
 
+  alias Termelix.HostBlob
   alias Termelix.Hosts
   alias Termelix.Hosts.ProxyChain
 
@@ -23,8 +24,7 @@ defmodule TermelixWeb.HostNormalizer do
   # column — which meant the same secret was stored twice: once field-encrypted under
   # `sudo_password`, and once in cleartext inside a blob that was handed back verbatim in every
   # host list. Stripped here as well as on write, because a row saved by an older client still
-  # has it and must not leak on read.
-  @blob_secret_keys ~w(sudoPassword password keyPassword)
+  # has it and must not leak on read. `Termelix.HostBlob` knows the keys.
 
   # JSON blob fields → parsed; value is the fallback when null/blank/invalid.
   # `socks5ProxyChain` is not in this list: its nodes carry a secret, so it goes through
@@ -93,29 +93,11 @@ defmodule TermelixWeb.HostNormalizer do
   # against a running server. The application never READS either of them, which is exactly why the
   # gap was easy to argue away — but "the API never returns a secret" is the rule, and a secret it
   # does not happen to use is still a secret it handed over.
-  #
-  # Both string and atom keys are dropped: `parse_json/2` decodes with string keys, but a caller
-  # that built the structure itself (tests, a future internal writer) would use atoms, and a
-  # scrubber handling only one of the two passes its tests and leaks in production.
   defp scrub_blob_secrets(map) do
     Enum.reduce(@json_object_fields, map, fn field, acc ->
-      Map.put(acc, field, drop_secret_keys(acc[field]))
+      Map.put(acc, field, HostBlob.drop_secrets(acc[field]))
     end)
   end
-
-  defp drop_secret_keys(blob) when is_map(blob) do
-    blob
-    |> Enum.reject(fn {key, _value} -> secret_key?(key) end)
-    |> Map.new(fn {key, value} -> {key, drop_secret_keys(value)} end)
-  end
-
-  defp drop_secret_keys(blob) when is_list(blob), do: Enum.map(blob, &drop_secret_keys/1)
-
-  defp drop_secret_keys(blob), do: blob
-
-  defp secret_key?(key) when is_atom(key), do: secret_key?(Atom.to_string(key))
-  defp secret_key?(key) when is_binary(key), do: key in @blob_secret_keys
-  defp secret_key?(_key), do: false
 
   # The chain's node passwords are write-only like every other secret. Each node gets a
   # `hasPassword` presence flag instead. A row saved before the passwords moved to the encrypted

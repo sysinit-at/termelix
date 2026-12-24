@@ -7,7 +7,7 @@ defmodule Termelix.TicketRequestsTest do
   use Termelix.DataCase, async: false
 
   alias Termelix.{AccessTickets, Accounts, Hosts, Rbac, Revocation, Settings, TicketRequests}
-  alias Termelix.Schema.{AccessTicket, ApiKey, TicketRequest}
+  alias Termelix.Schema.{AccessTicket, ApiKey, HostAccess, TicketRequest}
 
   setup do
     {:ok, admin, true} = Accounts.register_user("req-admin-#{unique()}", "correct horse battery")
@@ -148,6 +148,21 @@ defmodule Termelix.TicketRequestsTest do
       assert approved.grantedDurationSeconds == 120
     end
 
+    test "a use limit that is not a positive number is refused and leaves the request pending",
+         ctx do
+      {:ok, request} = file(ctx.requester, ctx.host)
+
+      for bad <- [0, -1, "3x"] do
+        assert {:error, :invalid_uses} =
+                 TicketRequests.approve(ctx.admin, request.id, %{"grantedUses" => bad})
+
+        assert Repo.get(TicketRequest, request.id).state == "pending"
+      end
+
+      assert {:ok, %{grantedUses: nil}} =
+               TicketRequests.approve(ctx.admin, request.id, %{"grantedUses" => nil})
+    end
+
     test "deny records a reason and blocks activation", ctx do
       {:ok, request} = file(ctx.requester, ctx.host)
 
@@ -238,6 +253,32 @@ defmodule Termelix.TicketRequestsTest do
       Rbac.revoke_host_access(access_id, ctx.host.id)
       assert TicketRequests.activate(ctx.granted, second.id) == {:error, :access_ended}
       assert Repo.get(TicketRequest, second.id).state == "approved"
+    end
+
+    test "an activated ticket ends with the grant when nobody reviewed the request", ctx do
+      {:ok, request} = file(ctx.granted, ctx.host)
+      {:ok, %{ticketId: ticket_id}, secret} = TicketRequests.activate(ctx.granted, request.id)
+      assert {:ok, _} = AccessTickets.redeem(secret, %{ip: "203.0.113.40"})
+
+      # Not through `Rbac.revoke_host_access/2`: a grant can also run out or end with a role.
+      Repo.delete_all(from(ha in HostAccess, where: ha.hostId == ^ctx.host.id))
+
+      assert {:error, :revoked} = AccessTickets.redeem(secret, %{ip: "203.0.113.40"})
+      assert Repo.get(AccessTicket, ticket_id).redeemedCount == 1
+    end
+
+    test "a ticket an admin approved does not depend on a grant", ctx do
+      {:ok, request} = file(ctx.requester, ctx.host)
+      {:ok, _} = TicketRequests.approve(ctx.admin, request.id, %{})
+      {:ok, %{ticketId: ticket_id}, secret} = TicketRequests.activate(ctx.requester, request.id)
+
+      # Neither the end of another user's grant nor the end of the admin's sessions touches it.
+      [%{id: access_id}] = Repo.all(from ha in HostAccess, where: ha.hostId == ^ctx.host.id)
+      Rbac.revoke_host_access(access_id, ctx.host.id)
+      Revocation.revoke_user(ctx.admin.id, :test)
+
+      assert Repo.get(AccessTicket, ticket_id).isActive == true
+      assert {:ok, _} = AccessTickets.redeem(secret, %{ip: "203.0.113.41"})
     end
 
     test "concurrent activations of one approved request mint exactly one ticket", ctx do

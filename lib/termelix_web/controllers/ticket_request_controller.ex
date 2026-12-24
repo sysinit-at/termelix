@@ -91,10 +91,20 @@ defmodule TermelixWeb.TicketRequestController do
   # POST /admin/ticket-requests/:id/approve
   def approve(conn, %{"id" => id} = params) do
     case TicketRequests.approve(conn.assigns.current_user, id, params) do
-      {:ok, request} -> json(conn, %{request: TicketRequests.to_public(request)})
-      {:error, :not_found} -> error(conn, 404, "No such request")
-      {:error, :not_pending} -> error(conn, 409, "This request is not pending")
-      {:error, _reason} -> error(conn, 500, "Could not approve the request")
+      {:ok, request} ->
+        json(conn, %{request: TicketRequests.to_public(request)})
+
+      {:error, :not_found} ->
+        error(conn, 404, "No such request")
+
+      {:error, :not_pending} ->
+        error(conn, 409, "This request is not pending")
+
+      {:error, :invalid_uses} ->
+        error(conn, 400, "grantedUses must be a positive number. Leave it out for no limit")
+
+      {:error, _reason} ->
+        error(conn, 500, "Could not approve the request")
     end
   end
 

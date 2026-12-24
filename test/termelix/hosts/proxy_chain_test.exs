@@ -110,6 +110,21 @@ defmodule Termelix.Hosts.ProxyChainTest do
     assert ProxyChain.public_nodes("not json") == []
   end
 
+  test "a secret under another key of a node is neither stored nor returned" do
+    node =
+      node_map("p1", %{
+        "sudoPassword" => "LEAK",
+        "auth" => %{"password" => "LEAK", "method" => "basic"},
+        "note" => ~s({"keyPassword":"LEAK"})
+      })
+
+    {public, nil} = ProxyChain.merge([node], nil, nil)
+    clean = %{"auth" => %{"method" => "basic"}, "note" => "{}", "hasPassword" => false}
+
+    assert Jason.decode!(public) == [node_map("p1", clean)]
+    assert ProxyChain.public_nodes(Jason.encode!([node])) == [node_map("p1", clean)]
+  end
+
   test "from_param accepts a list or JSON text and drops non-object entries" do
     assert ProxyChain.from_param([%{host: "p1"}, "junk"]) == [%{"host" => "p1"}]
     assert ProxyChain.from_param(~s([{"host":"p1"}])) == [%{"host" => "p1"}]

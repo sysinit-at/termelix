@@ -412,11 +412,13 @@ defmodule TermelixWeb.FileManagerController do
         )
         |> send_chunked(200)
 
-      # Headers are already sent, so a mid-stream failure can only truncate the download;
-      # the conn returned on the error path is simply the pre-stream one.
+      # Headers are already sent, so a failed read cannot become an error status. Returning the
+      # conn would end the body like a complete one, and the client would keep a cut-off file as
+      # a good download. Raising ends the connection without the final chunk.
       case Sftp.stream_download(download, conn, &write_chunk/2) do
         {:ok, conn} -> conn
-        {:error, _reason} -> conn
+        {:error, {:client, _reason}} -> conn
+        {:error, reason} -> raise TermelixWeb.DownloadAborted, reason
       end
     else
       {:error, :missing_session} -> error(conn, 400, "Missing download parameters")
@@ -527,8 +529,8 @@ defmodule TermelixWeb.FileManagerController do
     end
   end
 
-  # No current client sends this — writes fall back to `Sftp.write_file/5`'s sniffing
-  # heuristic — but a caller that knows which it means can say so explicitly instead.
+  # The web and macOS clients send the encoding `readFile` answered. Released mobile versions do
+  # not; see `Sftp.write_file/5` for what a missing one means.
   defp optional_encoding(params) do
     case params["encoding"] do
       s when is_binary(s) -> s
@@ -559,11 +561,12 @@ defmodule TermelixWeb.FileManagerController do
   end
 
   # Per-chunk consumer for `Sftp.stream_download/3`: push the chunk to the client, threading
-  # the conn (every `Plug.Conn.chunk/2` call returns it updated); abort on send failure.
+  # the conn (every `Plug.Conn.chunk/2` call returns it updated); abort on send failure. The tag
+  # tells a client that went away from a host that stopped sending.
   defp write_chunk(chunk, conn) do
     case Plug.Conn.chunk(conn, chunk) do
       {:ok, conn} -> {:ok, conn}
-      {:error, reason} -> {:error, reason}
+      {:error, reason} -> {:error, {:client, reason}}
     end
   end
 
@@ -574,6 +577,9 @@ defmodule TermelixWeb.FileManagerController do
     do: error(conn, 400, "SSH connection not established")
 
   defp respond_error(conn, :permission_denied), do: error(conn, 403, "Permission denied")
+
+  defp respond_error(conn, :invalid_name),
+    do: error(conn, 400, ~s(Invalid name. A name cannot contain "/" and cannot be "." or ".."))
 
   # Capacity, not a broken host — see `@pool_exhausted_message`. Both shapes are matched because
   # the envelope depends on where the checkout was refused: `Termelix.SSH.Sftp` wraps a failed

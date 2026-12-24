@@ -8,7 +8,17 @@ defmodule Termelix.AccessTicketsTest do
   """
   use Termelix.DataCase, async: false
 
-  alias Termelix.{AccessTickets, Accounts, ApiKeys, Hosts, LoginProtection, Revocation, Settings}
+  alias Termelix.{
+    AccessTickets,
+    Accounts,
+    ApiKeys,
+    Hosts,
+    LoginProtection,
+    Rbac,
+    Revocation,
+    Settings
+  }
+
   alias Termelix.Schema.AccessTicket
 
   setup do
@@ -126,6 +136,19 @@ defmodule Termelix.AccessTicketsTest do
 
       assert ticket.usesLeft == nil
       assert ticket.maxUses == nil
+    end
+
+    # 0, -1 and "3x" used to mean "no limit".
+    test "a limit that is not a positive number is refused, not read as unlimited", ctx do
+      for bad <- [0, -1, "0", "3x", "", 2.5, false] do
+        assert {:error, :invalid_uses} = mint(ctx.owner, ctx.host, max_uses: bad)
+      end
+
+      assert AccessTickets.list_all() == []
+
+      assert {:ok, %{maxUses: 5}, _secret} = mint(ctx.owner, ctx.host, max_uses: 5)
+      assert {:ok, %{maxUses: 5}, _secret} = mint(ctx.owner, ctx.host, max_uses: "5")
+      assert {:ok, %{maxUses: nil}, _secret} = mint(ctx.owner, ctx.host, max_uses: nil)
     end
 
     test "list_for_owner returns owned tickets, public shapes only", ctx do
@@ -267,6 +290,118 @@ defmodule Termelix.AccessTicketsTest do
 
       reloaded = Repo.get(AccessTicket, ticket.id)
       assert reloaded.usesLeft == 3
+    end
+  end
+
+  # The ticket acts as the host owner. Before, nothing looked at the person who had minted it, so a
+  # ticket kept its full length after its minter had lost the right to hand out access.
+  describe "a ticket ends with the right it was minted on" do
+    defp share(ctx, user, level) do
+      {access_id, _created?} =
+        Rbac.upsert_host_access(%{
+          hostId: ctx.host.id,
+          grantedBy: ctx.owner.id,
+          permissionLevel: level,
+          expiresAt: nil,
+          targetType: :user,
+          targetUserId: user.id
+        })
+
+      access_id
+    end
+
+    defp assert_refused_without_a_use(ticket, secret) do
+      assert {:error, :revoked} = AccessTickets.redeem(secret, %{ip: "203.0.113.30"})
+      assert Repo.get(AccessTicket, ticket.id).usesLeft == ticket.usesLeft
+    end
+
+    test "a grant that no longer allows sharing refuses the redemption", ctx do
+      access_id = share(ctx, ctx.stranger, "manage")
+      {:ok, ticket, secret} = mint(ctx.stranger, ctx.host)
+      assert {:ok, _} = AccessTickets.redeem(secret, %{ip: "203.0.113.30"})
+      ticket = Repo.get(AccessTicket, ticket.id)
+
+      Rbac.update_host_access_grant(access_id, ctx.host.id, %{permissionLevel: "edit"})
+      assert_refused_without_a_use(ticket, secret)
+    end
+
+    test "revoking the grant ends the ticket and the key it gave out", ctx do
+      access_id = share(ctx, ctx.stranger, "manage")
+      {:ok, ticket, secret} = mint(ctx.stranger, ctx.host)
+      {:ok, owners, owners_secret} = mint(ctx.owner, ctx.host)
+      {:ok, %{token: token}} = AccessTickets.redeem(secret, %{ip: "203.0.113.31"})
+      assert {:ok, _} = ApiKeys.authenticate(token)
+
+      Rbac.revoke_host_access(access_id, ctx.host.id)
+
+      assert Repo.get(AccessTicket, ticket.id).isActive == false
+      assert {:error, :invalid} = ApiKeys.authenticate(token)
+      # The owner's ticket on the same host rests on something else.
+      assert Repo.get(AccessTicket, owners.id).isActive == true
+      assert {:ok, _} = AccessTickets.redeem(owners_secret, %{ip: "203.0.113.31"})
+    end
+
+    # A role hands out the grant to everybody who has it, so losing the role is losing the grant.
+    for {name, function} <- [
+          {"taking the role from the minter", :remove_role_from_user},
+          {"deleting the role", :delete_role}
+        ] do
+      test "#{name} ends the ticket and the key it gave out", ctx do
+        {:ok, role_id} =
+          Rbac.create_role(%{
+            name: "ops-#{unique()}",
+            displayName: "Ops",
+            description: nil,
+            permissions: nil
+          })
+
+        :ok = Rbac.assign_role_to_user(ctx.stranger.id, role_id, ctx.owner.id)
+
+        Rbac.upsert_host_access(%{
+          hostId: ctx.host.id,
+          grantedBy: ctx.owner.id,
+          permissionLevel: "manage",
+          expiresAt: nil,
+          targetType: :role,
+          targetRoleId: role_id
+        })
+
+        {:ok, ticket, secret} = mint(ctx.stranger, ctx.host)
+        {:ok, owners, _secret} = mint(ctx.owner, ctx.host)
+        {:ok, %{token: token}} = AccessTickets.redeem(secret, %{ip: "203.0.113.34"})
+        assert {:ok, _} = ApiKeys.authenticate(token)
+
+        case unquote(function) do
+          :remove_role_from_user -> :ok = Rbac.remove_role_from_user(ctx.stranger.id, role_id)
+          :delete_role -> :ok = Rbac.delete_role(role_id)
+        end
+
+        assert Repo.get(AccessTicket, ticket.id).isActive == false
+        assert {:error, :invalid} = ApiKeys.authenticate(token)
+        assert Repo.get(AccessTicket, owners.id).isActive == true
+      end
+    end
+
+    test "a minter without an account refuses the redemption", ctx do
+      share(ctx, ctx.stranger, "manage")
+      {:ok, ticket, secret} = mint(ctx.stranger, ctx.host)
+      Repo.delete_all(from(u in Termelix.Schema.User, where: u.id == ^ctx.stranger.id))
+      assert_refused_without_a_use(ticket, secret)
+    end
+
+    test "revoking the minter ends their tickets on hosts of others", ctx do
+      share(ctx, ctx.stranger, "manage")
+      {:ok, ticket, secret} = mint(ctx.stranger, ctx.host)
+      {:ok, %{token: token}} = AccessTickets.redeem(secret, %{ip: "203.0.113.32"})
+
+      assert Revocation.revoke_user(ctx.stranger.id, :test).tickets == 1
+      assert Repo.get(AccessTicket, ticket.id).isActive == false
+      assert {:error, :invalid} = ApiKeys.authenticate(token)
+    end
+
+    test "an admin's ticket on the host of another user works", ctx do
+      {:ok, _ticket, secret} = mint(ctx.admin, ctx.host)
+      assert {:ok, _} = AccessTickets.redeem(secret, %{ip: "203.0.113.33"})
     end
   end
 

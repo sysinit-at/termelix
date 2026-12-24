@@ -80,6 +80,7 @@ defmodule Termelix.UserDataExportTest do
             ~s({"sudoPassword":"TOP-LEVEL","fontSize":14}),
             ~s({"a":{"sudoPassword":"NESTED"}}),
             ~s([{"sudoPassword":"IN-ARRAY"}]),
+            ~S({"a":"{\"keyPassword\":\"IN-TEXT\"}"}),
             ~s({"sudoPassword":"MALFORMED",})
           ] do
         Repo.query!("UPDATE ssh_data SET terminal_config = ? WHERE id = ?", [blob, host.id])
@@ -91,7 +92,7 @@ defmodule Termelix.UserDataExportTest do
         # configuration, so it is dropped rather than passed through. The others keep their shape.
         exported_config = exported.terminalConfig || ""
 
-        for marker <- ["TOP-LEVEL", "NESTED", "IN-ARRAY", "MALFORMED"] do
+        for marker <- ["TOP-LEVEL", "NESTED", "IN-ARRAY", "IN-TEXT", "MALFORMED"] do
           refute exported_config =~ marker
         end
       end

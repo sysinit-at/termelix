@@ -7,6 +7,7 @@ defmodule TermelixWeb.HostParams do
   SSH config import), so an imported host is written exactly like one saved in the editor.
   """
 
+  alias Termelix.HostBlob
   alias Termelix.Hosts.ProxyChain
   alias Termelix.Schema.Host
 
@@ -94,7 +95,7 @@ defmodule TermelixWeb.HostParams do
   # Fields set identically on create and update (folder, userId and the auth-conditional
   # secrets differ and are layered on by the callers above). `socks5Password` is a secret and is
   # written by `put_socks5_password/3`, not here. `sudoPassword` is not written at all any more —
-  # see the note above `scrub_blob_secrets/1`.
+  # see the note above `scrub_blob/1`.
   defp base_attrs(params, auth, username, name) do
     %{
       connectionType: @connection_type,
@@ -128,12 +129,12 @@ defmodule TermelixWeb.HostParams do
       showServerStatsInSidebar: bool_param(params["showServerStatsInSidebar"]),
       defaultPath: nilify(params["defaultPath"]),
       # Both blobs are scrubbed of secret keys before they reach this unencrypted column — see
-      # `scrub_blob_secrets/1`. `terminalConfig` is where the old editor put the sudo password;
+      # `scrub_blob/1`. `terminalConfig` is where the old editor put the sudo password;
       # `statsConfig` has no history of it, but the guard costs nothing extra and a client that
       # nests a `password`/`keyPassword` in either blob (by mistake or on an old build) must not
       # have it persisted in the clear.
-      statsConfig: json_config(scrub_blob_secrets(params["statsConfig"])),
-      terminalConfig: json_config(scrub_blob_secrets(params["terminalConfig"])),
+      statsConfig: json_config(scrub_blob(params["statsConfig"])),
+      terminalConfig: json_config(scrub_blob(params["terminalConfig"])),
       # Stored as the text "true"/"false" (the column is TEXT). GET returns a real boolean, see
       # `HostNormalizer`.
       forceKeyboardInteractive:
@@ -184,6 +185,11 @@ defmodule TermelixWeb.HostParams do
   # On update the auth-type block preserves stored secrets unless a new value is supplied:
   # password/key/keyType are only written when truthy, so an omitted secret keeps its
   # ciphertext.
+  #
+  # The password of a key or credential host is optional, so it needs a way to be removed: absent
+  # keeps it, empty or null clears it, like `keyPassword`. Clients never see the stored value, and
+  # the macOS client does not send the field for these hosts. A change of the auth type without a
+  # password drops the old one in `Termelix.Hosts.update_host/3`, which knows the stored type.
   defp put_update_secrets(attrs, params, auth) do
     cond do
       auth == "password" ->
@@ -196,15 +202,12 @@ defmodule TermelixWeb.HostParams do
         |> put_if_truthy(:key, params["key"])
         |> put_if_present(:keyPassword, params, "keyPassword")
         |> put_if_truthy(:keyType, params["keyType"])
-        |> Map.put(:password, nilify(params["password"]))
+        |> put_if_present(:password, params, "password")
 
       auth == "credential" ->
-        Map.merge(attrs, %{
-          password: nilify(params["password"]),
-          key: nil,
-          keyPassword: nil,
-          keyType: nil
-        })
+        attrs
+        |> put_if_present(:password, params, "password")
+        |> Map.merge(%{key: nil, keyPassword: nil, keyType: nil})
 
       true ->
         # "agent" and any unknown type
@@ -284,30 +287,13 @@ defmodule TermelixWeb.HostParams do
   # `@secret_fields` still lists `sudoPassword`, so anything left in the column stays redacted and
   # encrypted; migration 20260726210000 nulls it.
   #
-  # The key set mirrors `TermelixWeb.HostNormalizer.@blob_secret_keys` (the read-side scrubber)
-  # and `Termelix.UserDataExport.@blob_secret_keys` (the export scrubber) — the same three keys
-  # must never reach either blob from any of the three sides.
-  @blob_secret_keys ~w(sudoPassword password keyPassword)
-
-  # Never store a secret in either blob. Handles both the map the SPA sends and a pre-encoded
-  # string, because both reach `json_config/1`.
-  # RECURSIVE, for the same reason the normalizer's is: dropping only a top-level map key let
-  # `[{"sudoPassword":"x"}]` and `{"a":{"sudoPassword":"x"}}` through to storage in cleartext.
-  defp scrub_blob_secrets(config) when is_map(config) do
-    config
-    |> Enum.reject(fn {key, _value} -> blob_secret_key?(key) end)
-    |> Map.new(fn {key, value} -> {key, scrub_blob_secrets(value)} end)
-  end
-
-  defp scrub_blob_secrets(config) when is_list(config),
-    do: Enum.map(config, &scrub_blob_secrets/1)
-
-  defp scrub_blob_secrets(config) when is_binary(config) do
+  # Handles both the map the SPA sends and a pre-encoded string, because both reach `json_config/1`.
+  defp scrub_blob(config) when is_binary(config) do
     case Jason.decode(config) do
       # Decoded and scrubbed whatever the shape — a list is as capable of carrying the key as a
       # map, and an earlier `when is_map(decoded)` guard simply returned those unchanged.
       {:ok, decoded} ->
-        scrub_blob_secrets(decoded)
+        scrub_blob(decoded)
 
       _undecodable ->
         # DROPPED, not stored verbatim. This clause used to return the string unchanged, which
@@ -318,15 +304,13 @@ defmodule TermelixWeb.HostParams do
         #
         # Nothing is lost: `HostNormalizer.parse_json/2` already resolves an undecodable blob to
         # nil, so this was never readable as configuration by anyone.
+        #
+        # This rule is only for the whole blob. A text INSIDE it is a setting such as the theme.
         nil
     end
   end
 
-  defp scrub_blob_secrets(config), do: config
-
-  defp blob_secret_key?(key) when is_atom(key), do: blob_secret_key?(Atom.to_string(key))
-  defp blob_secret_key?(key) when is_binary(key), do: key in @blob_secret_keys
-  defp blob_secret_key?(_key), do: false
+  defp scrub_blob(config), do: HostBlob.drop_secrets(config)
 
   defp json_config(x) when is_binary(x), do: if(x == "", do: nil, else: x)
   defp json_config(x) when x in [nil, false, 0, 0.0], do: nil

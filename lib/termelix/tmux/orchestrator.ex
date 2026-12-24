@@ -199,8 +199,12 @@ defmodule Termelix.Tmux.Orchestrator do
 
   # The pane a caller should work in: the session's first. Asked for separately rather than
   # parsed out of `new-session`'s output, because `-A` prints nothing when it attaches.
+  #
+  # The colon is what makes this a session. `list-panes` takes a window, and tmux reads a bare
+  # `=claude` as the window `claude` of the session used last. tmux names a window after the
+  # program in it, so an agent could get a pane out of somebody else's session.
   defp first_pane(host, session) do
-    target = Tmux.shell_escape("=" <> session)
+    target = Tmux.shell_escape("=" <> session <> ":")
 
     case Tmux.exec(
            host,

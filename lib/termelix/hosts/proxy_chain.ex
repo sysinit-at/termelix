@@ -26,6 +26,8 @@ defmodule Termelix.Hosts.ProxyChain do
   and to save before the boot migration (`Termelix.Hosts.ChainSecretMigration`) has moved it.
   """
 
+  alias Termelix.HostBlob
+
   @type node_map :: %{optional(String.t()) => term()}
 
   @doc """
@@ -144,9 +146,11 @@ defmodule Termelix.Hosts.ProxyChain do
     end
   end
 
+  # A node is a free-form map, so a client can nest a secret in it under another key.
   defp public_node(node, has_password?) do
     node
-    |> Map.drop(["password", "hasPassword"])
+    |> Map.delete("hasPassword")
+    |> HostBlob.drop_secrets()
     |> Map.put("hasPassword", has_password?)
   end
 
